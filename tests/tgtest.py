@@ -59,6 +59,13 @@ try:
     check('file with no caption gets name placeholder', rows[5]['text'] == '[文件] 报价.pdf' and rows[5]['res'] == 'tg:file:报价.pdf')
     before = sum(1 for x in f.calls if isinstance(x, tuple) and x[0] == 'messages')
     s.fetch('tg:u7'); check('fetch within TTL is served from cache', sum(1 for x in f.calls if isinstance(x, tuple) and x[0] == 'messages') == before)
+    f.hot = {}; f.hot_since = lambda chat, t: f.hot.get(chat, 0) > t
+    f.msgs[('u', 7)].insert(0, dict(id=6, ts=int(time.time()), sender='小明', text='允许 c500', media=None, name=''))
+    f.hot['tg:u7'] = time.time() + 1
+    n = s.fetch('tg:u7')
+    check('within the TTL, a chat Telegram says has a new message is read at once', n == 1)
+    f.hot = {}; del f.hot_since; f.msgs[('u', 7)].pop(0)
+    c = db(); c.execute('delete from msgs where chat="tg:u7" and local_id=6'); c.commit(); c.close()
     now = int(time.time()); f.msgs[('u', 7)].insert(0, dict(id=6, ts=now, sender='小明', text='新的', media=None, name=''))
     n = s.fetch('tg:u7', force=True)
     check('incremental fetch reads only newer messages (min_id)', n == 1 and f.calls[-1][2] == 5)

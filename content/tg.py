@@ -1,7 +1,8 @@
 """Telegram (user account) for wxbrief: on-demand reads, lazy media, and sending.
 
-Nothing runs in the background. A chat is read from Telegram only when somebody asks for it (agent
-via the API, or the page), and cached in the same `msgs` table with a `tg:` chat id. We never mark
+Nothing runs in the background, except while an agent waits on a Telegram chat (/api/wait): then the connection
+stays up and Telegram's update for a new message makes that chat be read at once. A chat is read from Telegram only
+when somebody asks for it (agent via the API, or the page), and cached in the same `msgs` table with a `tg:` chat id. We never mark
 anything as read. Sending (text or a file): Saved Messages and the user's allowlist directly; every
 other chat goes through a draft that the user approves on the page.
 
@@ -64,6 +65,12 @@ class Live:
         self.err = ''
         self.on_session = None     # callback(session_string) to persist the login
         self.lock = threading.RLock()
+        # while somebody waits for new messages (/api/wait), the connection stays up and Telegram's own updates say
+        # which chats got one: those are read at once instead of after the TTL. hot: chat key -> time of the update
+        self.listen_until = 0
+        self.hot = {}
+        self._handler = False
+        self.seen_n, self.listen_err = 0, ''
         threading.Thread(target=self._idle_loop, daemon=True).start()
 
     # -- plumbing
@@ -116,6 +123,7 @@ class Live:
             await self.client.disconnect()
         except Exception:
             pass
+        self._handler = False
         self.client = None
         self.qr = None
         self._me = None
@@ -142,15 +150,65 @@ class Live:
             try:
                 with self.lock:
                     if (self.client is not None and self.state in ('ready', 'logged_out') and not self.busy and
-                            time.time() - self.last > IDLE and self.client.is_connected()):
+                            time.time() - self.last > IDLE and self.client.is_connected() and time.time() > self.listen_until):
                         asyncio.run_coroutine_threadsafe(self.client.disconnect(), self.loop).result(10)
             except Exception:
                 pass
+            if time.time() < self.listen_until and self.state == 'ready':
+                try:                    # a dropped connection while somebody listens: back up, updates flow again
+                    self.listen(0)
+                except Exception:
+                    pass
+
+    # -- listening (only while somebody waits)
+    def listen(self, secs):
+        """Keep the connection up for `secs` more seconds and note which chats get new messages (see hot_since)."""
+        self.listen_until = max(self.listen_until, time.time() + secs)
+        if self.client is not None and self.client.is_connected() and self._handler:
+            return
+        async def go():
+            from telethon import events
+            from telethon.tl import types
+            c = await self._client()
+            from telethon.tl.functions.updates import GetStateRequest
+            me = await self._my_id(c)
+            await c(GetStateRequest())          # a request after connecting: Telegram starts sending updates
+            if not self._handler:
+                async def seen(ev):
+                    p = ev.message.peer_id
+                    if isinstance(p, types.PeerUser):
+                        k = 'me' if p.user_id == me else f'u{p.user_id}'
+                    elif isinstance(p, types.PeerChat):
+                        k = f'g{p.chat_id}'
+                    else:
+                        k = f'#{p.channel_id}'      # a supergroup (tg:g) or a channel (tg:c): same id
+                    self.hot[k] = time.time()
+                    self.seen_n += 1
+                c.add_event_handler(seen, events.NewMessage())
+                c.add_event_handler(seen, events.MessageEdited())
+                self._handler = True
+                self.log('telegram: listening for new messages')
+        try:
+            self._run(go(), 20, login=True)
+            self.listen_err = ''
+        except TGError as e:
+            if e.msg != self.listen_err:
+                self.log('telegram: listen failed:', e.msg)
+            self.listen_err = e.msg
+            raise
+
+    def hot_since(self, chat, t):
+        """Telegram told us of a new message in `chat` after time t."""
+        kind, i = split_chat(chat)
+        k = 'me' if kind == 'me' else (f'#{i}' if kind in ('c', 'g') and f'#{i}' in self.hot else f'{kind}{i}')
+        return self.hot.get(k, 0) > t
 
     # -- login (QR)
     def status(self):
         with self.lock:
-            return {'state': self.state, 'qr_url': self.qr_url, 'error': self.err}
+            return {'state': self.state, 'qr_url': self.qr_url, 'error': self.err,
+                    'listen': {'until': int(self.listen_until), 'handler': self._handler, 'updates': self.seen_n,
+                               'last_update': int(max(self.hot.values(), default=0)), 'error': self.listen_err}}
 
     def check(self):
         """Is the saved session still logged in? Updates state."""
@@ -622,7 +680,7 @@ class Service:
         st = self.adapter.status()
         return {'configured': self.configured(), 'api_hash_set': bool(c.get('api_hash')),
                 'api_id': c.get('api_id', ''), 'proxy': c.get('proxy', ''), 'state': st['state'],
-                'qr_url': st['qr_url'], 'error': st['error'], 'me': self.me_name,
+                'qr_url': st['qr_url'], 'error': st['error'], 'me': self.me_name, 'listen': st.get('listen'),
                 'has_session': bool(self._session())}
 
     def refresh_state(self):
@@ -822,7 +880,8 @@ class Service:
             since = now - max(1, int(days)) * 86400 if days else None
             need_back = since is not None and not end and (cover == 0 or cover > since + 120)
             need_more = cnt < want and not end
-            if not force and now - at < TTL and not need_back and not need_more:
+            hot = getattr(self.adapter, 'hot_since', None)
+            if not force and now - at < TTL and not need_back and not need_more and not (hot and hot(chat, at)):
                 return 0
             ref = self._ref(c, chat)
             new = 0
@@ -994,6 +1053,16 @@ class Service:
         if chat != 'tg:me' and chat not in self.allowed():
             raise TGError('needs_approval', '只有发给收藏夹或白名单里的会话才能直接发送')
         return self._send(chat, text, 'direct' if chat == 'tg:me' else 'allowlist')
+
+    def listen(self, secs):
+        """Somebody waits for new messages: have Telegram tell us at once (see Live.listen)."""
+        f = getattr(self.adapter, 'listen', None)
+        if f and self.configured():
+            try:
+                self._ready()
+                f(secs)
+            except TGError:
+                pass
 
     def allowed(self):
         """Chats the user lets agents send to without approval (managed on the settings page)."""

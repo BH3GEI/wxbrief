@@ -334,6 +334,7 @@ POST /api/send_file  {chat: "tgbot:话题号", name: "图.png", data: "<base64>"
     我在话题里发的图片和文件：消息里有 media.url，GET 它（带同样的 Authorization）就能下载原件。
 POST /api/edit   {chat: "tgbot:话题号", id, text}  改你在这个话题里发过的一条消息（id 是发送时返回的）。用来边写边显示：先发一条，再不停改它；改得太勤会被限流，隔一两秒改一次。也可以带 buttons。
 POST /api/react  {chat: "tgbot:话题号", id, emoji}  给我发的一条消息加一个表情，例如 👀 表示看到了；emoji 为空就去掉。只能用 Telegram 允许的表情。
+GET /api/wait?chat=tg:me（或 tg:u… 等 Telegram 会话）&after_id=   等这个会话的新消息：等待期间 brief 保持连接、接收 Telegram 的推送，新消息约 1 秒内返回（/api/messages 对 Telegram 会话平时有 60 秒缓存）。要即时拿到我在收藏夹等处回的话，用它并指定 chat。
 GET /api/wait?chat=tgbot:话题号&after_id=<上面返回的 id>   等我回复：只返回我发的消息（sender 是“我”），你自己发的不算；加 &all=1 返回全部。
     等回复不要在前台阻塞：把它放进后台任务或监视器里循环（例如 Claude Code 的 Monitor，或后台运行的命令），有消息才会通知你，前台照常做别的事。
     不要在前台一次等几分钟。可以直接用这段后台循环（换成你的 key 和话题号；last 用发送时返回的 id）：
@@ -379,6 +380,8 @@ def wait_new(q, key):
             c.close()
     q = {k: v for k, v in q.items() if k in ('after_id', 'chat', 'source', 'kind', 'limit')}
     end = time.time() + timeout
+    if tg.is_tg(chat) and ctx.TGS:
+        ctx.TGS.listen(timeout + 15)        # new messages in the chat are read when Telegram says, not after the TTL
     while True:
         if tgbot.is_bot(chat) and ctx.BOTS and (ctx.BOTS.get(chat) or {}).get('holder') == key['id']:
             ctx.BOTS.touch(chat)
