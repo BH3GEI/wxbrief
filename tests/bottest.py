@@ -24,7 +24,7 @@ class BotAPI:
     """Fake Bot API: update queue, sent messages, topics."""
     def __init__(self):
         self.updates, self.sent, self.calls, self.uid, self.next_topic, self.topics = [], [], [], 0, 100, {}
-        self.markups, self.answered = [], []
+        self.markups, self.answered, self.unkeyed = [], [], []
         self.dead, self.offline, self.gone_chats = set(), set(), set()
         self.edited, self.reacted, self.menus, self.deleted_threads = [], [], [], set()
     def push(self, from_id, text, chat_id=GROUP, thread=None, topic=True, **extra):
@@ -56,6 +56,8 @@ class BotAPI:
             self.menus.append(p); return True
         if method == 'getFile':
             return {'file_id': p['file_id'], 'file_size': 5, 'file_path': 'photos/x.jpg'}
+        if method == 'editMessageReplyMarkup':
+            self.unkeyed.append(p['message_id']); return True
         if method == 'answerCallbackQuery':
             self.answered.append(p['callback_query_id']); return True
         if method == 'sendMessage':
@@ -289,6 +291,14 @@ try:
     code, pressed = call(f"/api/messages?after_id={rb['id']}")
     check("pressing a button = the user saying its data; others' presses are dropped and every press is answered",
           [m['text'] for m in pressed] == ['/cc_model opus'] and pressed[0]['sender'] == '我' and api.answered == ['cb1', 'cb2'])
+    check('the first press takes the keyboard away', api.unkeyed == [900])
+    api.uid += 1
+    api.updates.append({'update_id': api.uid, 'callback_query': {'id': 'cb3', 'from': {'id': fake.owner}, 'data': '/cc_model sonnet',
+                        'message': {'message_id': 900, 'message_thread_id': tid1, 'chat': {'id': GROUP}}}})
+    ctx.BOTS.poll_once()
+    code, again = call(f"/api/messages?after_id={rb['id']}")
+    check('a second press on the same keyboard is answered but dropped',
+          [m['text'] for m in again] == ['/cc_model opus'] and api.answered[-1] == 'cb3')
 
     # ---------------- editing my own message (streaming) and reacting to the user's (seen)
     code, e = call('/api/edit', 'POST', {'chat': t1['chat'], 'id': r['id'], 'text': '日报写好了，要看吗？（改）'})
@@ -501,8 +511,8 @@ tgsrc = open(os.path.join(HERE, '..', 'content', 'tg.py')).read(); botsrc = open
 said = set(re.findall(r"(?:say|send_message)\('([^']*)'\)", tgsrc[tgsrc.index('def create_bot'):tgsrc.index('def create_group')]))
 check('the only fixed texts ever sent to BotFather are /newbot and /cancel', said == {'/newbot', '/cancel'}, str(said))
 methods = set(re.findall(r"self\.call\([^,]+, '(\w+)'", botsrc)) | set(re.findall(r"_topic_call\('(\w+)'", botsrc))
-check('Bot API methods used: send, edit own messages, react, read, rename, create/edit/close/reopen topics; nothing that deletes',
-      methods == {'getMe', 'getChat', 'getFile', 'answerCallbackQuery', 'sendMessage', 'sendRichMessage', 'editMessageText', 'setMessageReaction', 'setMyCommands', 'setMyName', 'getUpdates', 'createForumTopic', 'editForumTopic', 'closeForumTopic', 'reopenForumTopic'}, str(methods))
+check('Bot API methods used: send, edit own messages (and take a pressed keyboard away), react, read, rename, create/edit/close/reopen topics; nothing that deletes',
+      methods == {'getMe', 'getChat', 'getFile', 'answerCallbackQuery', 'sendMessage', 'sendRichMessage', 'editMessageText', 'editMessageReplyMarkup', 'setMessageReaction', 'setMyCommands', 'setMyName', 'getUpdates', 'createForumTopic', 'editForumTopic', 'closeForumTopic', 'reopenForumTopic'}, str(methods))
 check('the group is made with manage_topics only', 'ChatAdminRights(manage_topics=True)' in tgsrc)
 
 print('ALL PASS' if ok else 'FAILURES')

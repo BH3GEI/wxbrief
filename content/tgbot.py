@@ -270,6 +270,7 @@ class Bots:
         self.wake = threading.Event()
         self.autolisten = autolisten
         self.media_dir = var + '/tgbot_media'
+        self.pressed = {}                                         # keyboards already pressed: (chat, message id)
         self.get_file, self.upload = bot_get_file, bot_upload
 
     # ------------------------------------------------------------------ storage (the token never leaves this file)
@@ -898,6 +899,19 @@ class Bots:
                     pass
                 if ((q.get('from') or {}).get('id') == b['owner'] and (qm.get('chat') or {}).get('id') == g.get('id')
                         and qtid in d['topics'] and q.get('data')):
+                    # one press per keyboard: every keyboard is a single choice, and repeated taps (while the
+                    # topic is slow to answer) would each run again; the first press takes the buttons away
+                    mk = (g.get('id'), qm.get('message_id'))
+                    if mk in self.pressed:
+                        continue
+                    self.pressed[mk] = True
+                    while len(self.pressed) > 2000:
+                        self.pressed.pop(next(iter(self.pressed)))
+                    try:
+                        self.call(b['token'], 'editMessageReplyMarkup', {'chat_id': g.get('id'), 'message_id': qm.get('message_id'),
+                                                                        'reply_markup': {'inline_keyboard': []}}, self.proxy())
+                    except TGError:
+                        pass
                     if self._load()['topics'][qtid].get('closed'):
                         self._reopen(qtid)
                     self._store(qtid, -up['update_id'], int(self.now()), '我', q['data'])
