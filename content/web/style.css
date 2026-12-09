@@ -64,6 +64,8 @@ main.enter{animation:pgin .16s ease-out}main.enter-back{animation:pgback .16s ea
  padding:8px 16px calc(8px + env(safe-area-inset-bottom));border-top:1px solid var(--line);display:flex;align-items:flex-end;gap:8px}
 .compose textarea{flex:1;min-width:0;margin:0;resize:none;min-height:44px;max-height:124px;padding:10px;field-sizing:content;overflow-y:auto}
 .compose button{margin:0;min-height:44px;flex:none}
+/* keyboard up (compose.js): the bar sits on the bottom edge of the visible area */
+.compose.kb{position:fixed;left:0;right:0;bottom:auto;margin:0;z-index:60;padding-bottom:8px}
 .compose textarea::placeholder{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 /* 📎 (WeChat chats): a 44px square that opens the file / photo picker; the input itself is invisible on top of it */
 .wxfile{display:none}

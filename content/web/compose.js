@@ -32,3 +32,16 @@ function wxbFile(inp){var f=document.getElementById('wxfile');if(!inp.files||!in
  x.onerror=function(){f.dataset.sent='';lab.classList.remove('busy');inp.value='';say('上传失败，请重试');
   setTimeout(function(){if(t)t.placeholder=ph},4000)};
  say('上传中…');x.send(d)}
+/* iOS Safari and in-app web views (Telegram) do not shrink the page for the on-screen keyboard: a bar stuck to the
+   bottom of the page stays behind the keyboard. While the visual viewport is clearly shorter than the window (keyboard
+   up), the bar is fixed to the bottom edge of what is visible, and put back when the keyboard goes away. */
+(function(){var c=document.querySelector('form.compose'),vv=window.visualViewport;if(!c||!vv||c.dataset.kb)return;c.dataset.kb='1';
+ var ph=document.createElement('div');ph.className='kbph';ph.hidden=true;c.parentNode.insertBefore(ph,c);
+ function fit(){var gap=window.innerHeight-vv.height;
+  if(gap>80){var h=c.offsetHeight,want=(h+gap)+'px';
+   /* the space the bar left, plus the keyboard: the newest message ends right above the bar */
+   if(!c.classList.contains('kb')||ph.style.height!==want){ph.style.height=want;ph.hidden=false;c.classList.add('kb');
+    if(window.__wxbDown)setTimeout(window.__wxbDown,60)}
+   c.style.top=Math.round(vv.offsetTop+vv.height-c.offsetHeight)+'px'}
+  else if(c.classList.contains('kb')){c.classList.remove('kb');c.style.top='';ph.hidden=true;if(window.__wxbDown)window.__wxbDown()}}
+ vv.addEventListener('resize',fit);vv.addEventListener('scroll',fit);window.__wxbKb=fit;fit()})();

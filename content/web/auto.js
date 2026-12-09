@@ -18,7 +18,15 @@ if(chat){var stick=true,down=function(){window.scrollTo(0,document.documentEleme
  if('scrollRestoration' in history)history.scrollRestoration='manual';
  if(hit){stick=false;hit.classList.add('hl');hit.scrollIntoView({block:'center'});window.addEventListener('load',function(){hit.scrollIntoView({block:'center'})})}
  else{down();window.addEventListener('load',down);
-  [].forEach.call(document.images,function(i){if(!i.complete)i.addEventListener('load',function(){if(stick)down()})})}
+  [].forEach.call(document.images,function(i){if(!i.complete)i.addEventListener('load',function(){if(stick)down()})});
+  /* anything that changes the height later (fonts, pictures, messages synced in, the send status, the 📎 upload note)
+     keeps the newest message in view while the reader is at the bottom */
+  [150,400,1000].forEach(function(ms){setTimeout(function(){if(stick)down()},ms)});
+  if(window.ResizeObserver){var ro=new ResizeObserver(function(){if(stick)down()});
+   ['msgs','sendqbox'].forEach(function(id){var e=document.getElementById(id);if(e)ro.observe(e)});ro.observe(document.body)}
+  /* back to the page from the browser's cache: it comes back where it was left, scroll to the bottom again */
+  window.addEventListener('pageshow',function(e){if(e.persisted){stick=true;down()}})}
+ window.__wxbStick=function(){return stick};window.__wxbDown=function(){if(stick)down()};
  window.addEventListener('wheel',function(e){if(e.deltaY<0)stick=false},{passive:true});
  window.addEventListener('touchmove',function(){setTimeout(function(){stick=atBottom()},50)},{passive:true});
  window.addEventListener('keydown',function(e){if(/^(PageUp|ArrowUp|Home)$/.test(e.key))stick=false});
