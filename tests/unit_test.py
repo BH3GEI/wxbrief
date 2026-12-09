@@ -91,11 +91,28 @@ def test_image_scan():
     print('image key scan OK')
 
 
+def test_lldb_hex_bytes():
+    import keys
+    lines = [
+        '(lldb) memory read --size 1 --count 32 --format x $x1',
+        '0x10331fc50: 0x00 0x11 0x22 0x33 0x44 0x55 0x66 0x77',
+        '0x10331fc58: 0x88 0x99 0xaa 0xbb 0xcc 0xdd 0xee 0xff',
+        '0x10331fc60: 0x01 0x23 0x45 0x67 0x89 0xab 0xcd 0xef',
+        '0x10331fc68: 0x01 0x23 0x45 0x67 0x89 0xab 0xcd 0xef',
+    ]
+    got = []
+    for l in lines:
+        got.extend(keys._lldb_hex_bytes(l))
+    assert ''.join(got) == '00112233445566778899aabbccddeeff0123456789abcdef0123456789abcdef'
+    print('lldb hex parse OK')
+
+
 if __name__ == '__main__':
     try:
         test_unzstd()
         test_key_derive()
         test_image_scan()
+        test_lldb_hex_bytes()
         print('ALL UNIT CHECKS PASSED')
     finally:
         shutil.rmtree(TMP, ignore_errors=True)

@@ -1,10 +1,11 @@
 """API keys for agents: several named keys, each revocable. Stored in VAR/apikeys.json (0600).
 The pre-0.5 single token (VAR/token) is migrated as a key named 默认 so existing agents keep working."""
 import json, os, secrets, threading, time
+import runenv
 
-VAR = os.environ.get('VAR', '/lzcapp/var')
-PATH = VAR + '/apikeys.json'
-LEGACY = VAR + '/token'
+VAR = runenv.var_dir()
+PATH = os.path.join(VAR, 'apikeys.json')
+LEGACY = os.path.join(VAR, 'token')
 
 
 def _write(path, data):

@@ -92,7 +92,9 @@ Telegram 不读手机号。微信的联系人表保存了见过的所有人，�
 1. 安装 Python 3.10+（python.org 或 `brew install python`）。
 2. 解压后双击 `run-mac.command`，或终端 `python3 content/app.py`。
 3. 微信保持运行并登录。**注意**：macOS 的 SIP 会阻止读取微信（hardened runtime）进程内存，
-   即使 root 也不行。自动取密钥需要在恢复模式执行 `csrutil enable --without debug` 后重启；
+   即使 root 也不行。自动取密钥需要在恢复模式执行 `csrutil enable --without debug` 后重启，
+   且终端需具备「完全磁盘访问权限」；微信 4.1.10+ 不再在内存中缓存明文每库密钥，
+   应用会自动回退到 `lldb` 断点（`CCKeyDerivationPBKDF`），按页面提示退出并重新登录微信一次即可保存 `pass.bin`。
    不想改 SIP 的话，把别处取到的密钥放进 `~/.wxbrief/keys.json`（格式 `{salt_hex: key_hex}`）
    或 `~/.wxbrief/pass.bin`（账号口令，自动派生各库密钥），应用会直接用。
 4. 打开 http://127.0.0.1:3000 。

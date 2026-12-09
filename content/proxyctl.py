@@ -2,13 +2,14 @@
 the subscription URL (VAR/mihomo/sub_url, 0600, never shown again) and the live status from mihomo's API.
 Saving a subscription also puts socks5://proxy:7890 first in the Telegram proxy list; turning it off takes it out."""
 import json, os, re, urllib.request
+import runenv
 
 LOCAL = 'socks5://proxy:7890'
 API = 'http://proxy:9090'
 
 
 def _dir():
-    return os.path.join(os.environ.get('VAR', '/lzcapp/var'), 'mihomo')
+    return os.path.join(runenv.var_dir(), 'mihomo')
 
 
 def _write(path, text):
