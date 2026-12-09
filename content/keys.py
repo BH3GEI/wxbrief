@@ -10,7 +10,7 @@ Two capture paths, picked by runtime:
 Saved state (VAR dir, mode 600): pass.bin (passphrase, gdb path only) and keys.json
 (salt -> [raw key hexes], each verified against the db's first page before use).
 """
-import glob, hashlib, json, os, platform, re, select, shutil, struct, subprocess, sys, threading, time
+import glob, hashlib, json, os, platform, queue, re, shutil, struct, subprocess, sys, threading, time
 import runenv, wxdb
 
 VAR = runenv.var_dir()
@@ -18,6 +18,8 @@ PASS = VAR + '/pass.bin'
 KEYS = VAR + '/keys.json'
 WECHAT_EXE = '/lzcapp/var/apps/wechat/opt/wechat/wechat'  # path as seen inside the cloud WeChat container
 USE_GDB = runenv.LAZYCAT
+MACOS = sys.platform == 'darwin'
+LLDB_AFTER = 4   # macOS: consecutive memory-scan misses (WeChat running) before switching to the lldb hook
 # On Lazycat the privileged part (ptrace) lives in a separate container (capturer.py). The worker
 # only leaves a request file; the capturer writes pass.bin and a status note back into VAR.
 REMOTE = USE_GDB and os.environ.get('CAPTURE_REMOTE') == '1'
@@ -48,6 +50,7 @@ class Keys:
         self.cancel = False
         self.gdb = None
         self.lldb = None
+        self._lldb_lock = threading.Lock()
         self._pass_mtime = self._mtime(PASS)
         self.scan_proc = None
 
@@ -106,16 +109,17 @@ class Keys:
         return None
 
     def _detach_lldb(self):
-        pr = self.lldb
+        """Called from the capture thread and from cancel/release (HTTP thread): only one caller takes the process."""
+        with self._lldb_lock:
+            pr, self.lldb = self.lldb, None
         if not pr or pr.poll() is not None:
-            self.lldb = None
             return
         try:
             if pr.stdin and not pr.stdin.closed:
                 pr.stdin.write('detach\nquit\n')
                 pr.stdin.flush()
                 pr.stdin.close()
-        except OSError:
+        except (OSError, ValueError):     # closed or broken pipe: lldb is exiting anyway
             pass
         try:
             pr.wait(10)
@@ -125,7 +129,6 @@ class Keys:
                 pr.wait(5)
             except Exception:
                 pass
-        self.lldb = None
 
     def release(self):
         """Detach gdb/lldb cleanly: SIGINT stops gdb's 'continue' so it detaches and removes the
@@ -228,6 +231,7 @@ class Keys:
         self.log('key: no usable saved key; will scan WeChat process memory for the db keys')
         page = open(probe_db, 'rb').read(wxdb.PS)
         want_salt = page[:16].hex()
+        misses = 0
         try:
             while True:
                 if self.cancel:
@@ -236,6 +240,7 @@ class Keys:
                 salt_pages = self._wanted_salts()
                 pids = memscan.find_pids()
                 if not pids:
+                    misses = 0
                     self.capture_note = '微信没有在运行：请打开微信并登录，会自动完成取密钥'
                     time.sleep(15)
                     continue
@@ -249,7 +254,10 @@ class Keys:
                     continue
                 keys = found.get(want_salt)
                 if not keys:
-                    if sys.platform == 'darwin':
+                    misses += 1
+                    # a miss also happens while WeChat is still logging in (4.0.x keeps the keys in memory then),
+                    # so switch to the lldb hook (4.1.10+) only after several misses in a row
+                    if MACOS and misses >= LLDB_AFTER:
                         if shutil.which('lldb'):
                             self.log('key: memory scan found no cached key; falling back to lldb CCKeyDerivationPBKDF hook (WeChat 4.1.10+)')
                             self._lldb_loop(probe_db)
@@ -371,19 +379,18 @@ class Keys:
                 pass
             by = []
             tail = []
+            lines = _line_queue(pr.stdout)
             try:
                 while True:
                     if self.cancel:
                         self._detach_lldb()
                         self.capture_note = '已取消'
                         return
-                    r, _, _ = select.select([pr.stdout], [], [], 1.0)
-                    if not r:
-                        if pr.poll() is not None:
-                            break
+                    try:
+                        line = lines.get(timeout=1.0)
+                    except queue.Empty:
                         continue
-                    line = pr.stdout.readline()
-                    if not line:
+                    if line is None:
                         break
                     tail.append(line.strip())
                     if len(tail) > 20:
@@ -502,6 +509,22 @@ end
 continue
 detach
 '''
+
+
+def _line_queue(stream):
+    """Lines of a text stream delivered through a queue by a reader thread (None at EOF), so the caller can wait
+    with a timeout. select() on the fd plus readline() would leave lines stuck in Python's read buffer."""
+    q = queue.Queue()
+
+    def pump():
+        try:
+            for line in stream:
+                q.put(line)
+        except (OSError, ValueError):
+            pass
+        q.put(None)
+    threading.Thread(target=pump, daemon=True).start()
+    return q
 
 
 def _lldb_hex_bytes(line):

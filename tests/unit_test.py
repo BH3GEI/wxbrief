@@ -107,12 +107,98 @@ def test_lldb_hex_bytes():
     print('lldb hex parse OK')
 
 
+def test_line_queue():
+    """Lines written in one chunk all come through (select()+readline() left them in Python's buffer)."""
+    import queue, subprocess, keys
+    pr = subprocess.Popen([sys.executable, '-c', 'import sys,time; sys.stdout.write("a\\nb\\nc\\nd\\n"); '
+                           'sys.stdout.flush(); time.sleep(5)'], stdout=subprocess.PIPE, text=True)
+    try:
+        q = keys._line_queue(pr.stdout)
+        got = [q.get(timeout=3).strip() for _ in range(4)]
+        assert got == ['a', 'b', 'c', 'd'], got
+        try:
+            q.get(timeout=0.3)
+            raise AssertionError('unexpected extra line')
+        except queue.Empty:
+            pass
+    finally:
+        pr.kill(); pr.wait()
+    print('lldb line queue OK')
+
+
+def test_detach_lldb():
+    """cancel (HTTP thread) and the capture thread may detach at once: one takes the process, no exception."""
+    import subprocess, threading, keys
+    k = keys.Keys(lambda *a: None)
+    pr = subprocess.Popen(['cat'], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, text=True)
+    k.lldb = pr
+    errs = []
+
+    def go():
+        try:
+            k._detach_lldb()
+        except Exception as e:
+            errs.append(e)
+    ts = [threading.Thread(target=go) for _ in range(8)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(15)
+    assert not errs and k.lldb is None and pr.poll() is not None, (errs, k.lldb, pr.poll())
+
+    class ClosedPipe:          # stdin closed between the check and the write
+        closed = False
+
+        def write(self, _):
+            raise ValueError('I/O operation on closed file')
+
+    class Proc:
+        stdin = ClosedPipe()
+        done = False
+
+        def poll(self):
+            return 0 if self.done else None
+
+        def wait(self, _=None):
+            self.done = True
+    k.lldb = Proc()
+    k._detach_lldb()
+    assert k.lldb is None
+    print('lldb detach (concurrent / closed stdin) OK')
+
+
+def test_lldb_fallback_after_misses():
+    """macOS: a scan miss while WeChat is still logging in must not switch to the lldb hook at once."""
+    import types, keys, memscan, wxdb
+    probe = os.path.join(TMP, 'probe.db')
+    open(probe, 'wb').write(os.urandom(wxdb.PS))
+    saved = (keys.MACOS, keys.shutil, keys.time, memscan.find_pids)
+    pids = iter([[1], [1], [], [1], [1], [1], [1], [1], [1]])   # WeChat restarts after two misses
+    try:
+        keys.MACOS = True
+        keys.shutil = types.SimpleNamespace(which=lambda n: '/usr/bin/lldb')
+        keys.time = types.SimpleNamespace(sleep=lambda s: None, time=__import__('time').time)
+        memscan.find_pids = lambda: next(pids)
+        k = keys.Keys(lambda *a: None)
+        scans, hooked = [], []
+        k._scan_pids = lambda p, sp: scans.append(1) or {}
+        k._lldb_loop = lambda db: hooked.append(len(scans))
+        k._memscan_loop(probe)
+        assert hooked == [2 + keys.LLDB_AFTER], (hooked, keys.LLDB_AFTER)
+    finally:
+        keys.MACOS, keys.shutil, keys.time, memscan.find_pids = saved
+    print('lldb fallback after', keys.LLDB_AFTER, 'misses in a row OK')
+
+
 if __name__ == '__main__':
     try:
         test_unzstd()
         test_key_derive()
         test_image_scan()
         test_lldb_hex_bytes()
+        test_line_queue()
+        test_detach_lldb()
+        test_lldb_fallback_after_misses()
         print('ALL UNIT CHECKS PASSED')
     finally:
         shutil.rmtree(TMP, ignore_errors=True)
