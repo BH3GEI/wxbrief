@@ -141,7 +141,13 @@ def ingest(K):
     save_contacts(out, crows)
     backfill = kv_get('res_version') != RES_VERSION   # rows stored before media refs existed
     last = {r['chat']: r['last_local'] for r in out.execute('select chat, last_local from chats')}
+    if not out.execute('select 1 from chat_shards limit 1').fetchone():
+        # first run with per-shard progress: what was read so far counts as message_0.db's (rows from other shards
+        # were stored under their raw local_id; they are re-keyed below when their shard is read)
+        out.execute("insert or ignore into chat_shards(chat, shard, last_local) select chat, 0, last_local from chats "
+                    "where last_local > 0 and chat not like 'tg%'")
     shard_last = {(r['chat'], r['shard']): r['last_local'] for r in out.execute('select chat, shard, last_local from chat_shards')}
+    old_cut = int(time.time()) - 3600
     for path in sorted(glob.glob(store + '/message/message_[0-9]*.db')):
         m_sh = re.search(r'message_(\d+)\.db$', os.path.basename(path))
         shard = int(m_sh.group(1)) if m_sh else 0
@@ -162,7 +168,8 @@ def ingest(K):
                 if t not in tables or SKIP.match(chat):
                     continue
                 grp = chat.endswith('@chatroom')
-                lo = shard_last.get((chat, shard), last.get(chat, 0) if shard == 0 else 0)
+                lo = shard_last.get((chat, shard), 0)
+                catchup = shard > 0 and not lo and chat in last   # a known chat's shard read for the first time
                 if backfill and lo:
                     old = m.execute(f'select local_id, local_type, message_content, packed_info_data from {t} '
                                     f'where local_id <= ? and (local_type & 4294967295) in (3, 43, 49)', (lo,)).fetchall()
@@ -189,15 +196,21 @@ def ingest(K):
                                  f'packed_info_data from {t} where local_id > ? order by local_id', (lo,)).fetchall()
                 if not rows:
                     continue
+                if catchup:
+                    # rows of this shard stored earlier under the raw local_id: give them the shard key, so the
+                    # insert below finds them instead of storing them twice
+                    out.executemany('update or ignore msgs set local_id=? where chat=? and local_id=? and server_id is ? and ts is ?',
+                                    [((shard << 32) | lid, chat, lid, sid, ts) for lid, sid, lt, rs, ts, content, pk in rows])
                 batch = []
                 for lid, sid, lt, rs, ts, content, pk in rows:
                     who, text, res = render(lt or 0, content, grp, pk)
                     if res == 'voice':
                         res = f'voice:{lid}'
                     sender = ids.get(rs) or who or (chat if not grp else '?')
-                    batch.append((chat, (shard << 32) | lid, sid, ts, (lt or 0) & 0xFFFFFFFF, names.get(sender, sender), text, res))
-                out.executemany('insert or ignore into msgs(chat, local_id, server_id, ts, type, sender, text, res) '
-                                'values(?,?,?,?,?,?,?,?)', batch)
+                    batch.append((chat, (shard << 32) | lid, sid, ts, (lt or 0) & 0xFFFFFFFF, names.get(sender, sender), text, res,
+                                  int(catchup and (ts or 0) < old_cut)))   # history found late: keep out of after_id pulls
+                cur = out.executemany('insert or ignore into msgs(chat, local_id, server_id, ts, type, sender, text, res, backfill) '
+                                      'values(?,?,?,?,?,?,?,?,?)', batch)
                 hi = rows[-1][0]
                 out.execute('insert into chats(chat, name, last_local) values(?,?,?) on conflict(chat) do update set '
                             'name=excluded.name, last_local=max(last_local, excluded.last_local)',
@@ -206,9 +219,7 @@ def ingest(K):
                             'do update set last_local=max(last_local, excluded.last_local)',
                             (chat, shard, hi))
                 shard_last[(chat, shard)] = hi
-                if shard == 0:
-                    last[chat] = hi
-                new += len(batch)
+                new += cur.rowcount
             # refresh chat display names
             for chat in ids.values():
                 if chat in names:
