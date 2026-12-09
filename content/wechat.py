@@ -72,7 +72,7 @@ def _render(lt, raw, is_group):
                 if ref.startswith('<'):
                     ref = '…'
                 return who, f'{title}（回复 {refwho}：{ref[:80]}）'
-            if typ == '6': return who, f'[文件] {title}'
+            if typ in ('6', '74'): return who, f'[文件] {title}'   # 74: a file the sender is still uploading
             if typ == '5':
                 url = (x.findtext('.//appmsg/url') or '').strip()
                 return who, f'[链接] {title} {url[:200]}'
@@ -84,7 +84,9 @@ def _render(lt, raw, is_group):
         return who, '[卡片消息]'
     return who, f'[类型{t}]'
 
-RES_VERSION = '1'
+RESCAN = 50          # app messages re-read below each chat's high-water mark
+
+RES_VERSION = '2'   # 2: appmsg type 74 files get a file: ref (and the [文件] label)
 
 def contact_kind(u):
     """person, group, or other (official accounts, enterprise and system entries)."""
@@ -161,9 +163,18 @@ def ingest(K):
                 if backfill and lo:
                     old = m.execute(f'select local_id, local_type, message_content, packed_info_data from {t} '
                                     f'where local_id <= ? and (local_type & 4294967295) in (3, 43, 49)', (lo,)).fetchall()
-                    fill = [(r, chat, lid) for lid, lt, content, pk in old
-                            for r in [render(lt or 0, content, grp, pk)[2]] if r and r != 'voice']
-                    out.executemany('update msgs set res=? where chat=? and local_id=? and res is null', fill)
+                    fill = [(r, tx, chat, lid) for lid, lt, content, pk in old
+                            for _, tx, r in [render(lt or 0, content, grp, pk)] if r and r != 'voice']
+                    out.executemany('update msgs set res=?, text=? where chat=? and local_id=? and res is null', fill)
+                if lo:
+                    # WeChat rewrites some rows in place (a file still uploading becomes a finished one): re-read the
+                    # app messages of the last day near the top so text and media ref follow.
+                    upd = m.execute(f'select local_id, local_type, message_content, packed_info_data from {t} '
+                                    f'where local_id > ? and local_id <= ? and (local_type & 4294967295) = 49 '
+                                    f'and create_time > ?', (lo - RESCAN, lo, int(time.time()) - 86400)).fetchall()
+                    out.executemany('update msgs set text=?, res=? where chat=? and local_id=? and (text is not ? or res is not ?)',
+                                    [(tx, r, chat, lid, tx, r) for lid, lt, content, pk in upd
+                                     for _, tx, r in [render(lt or 0, content, grp, pk)]])
                 if lo:
                     vs = m.execute(f'select local_id, local_type, message_content, packed_info_data from {t} '
                                    f'where local_id <= ? and (local_type & 4294967295) = 34', (lo,)).fetchall()
