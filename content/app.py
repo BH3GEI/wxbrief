@@ -288,7 +288,8 @@ def make_handler(K):
                 # because we bind to 127.0.0.1); /api/ is the public path and stays read-only.
                 if u.path not in ('/keys/create', '/keys/revoke', '/keys/reset', '/drafts/dismiss', '/drafts/edit', '/capture/start', '/capture/cancel',
                                   '/tg/config', '/tg/login', '/tg/password', '/tg/logout', '/tg/send', '/refresh',
-                                  '/bots/config', '/bots/setup', '/proxy/config', '/tg/allow', '/wx/send', '/wx/allow', '/chat/send'):
+                                  '/bots/config', '/bots/setup', '/proxy/config', '/tg/allow', '/wx/send', '/wx/allow', '/chat/send',
+                                  '/wx/sendq/dismiss', '/wx/sendq/clear'):
                     return self.send('not found', 404, 'text/plain')
                 # CSRF guard. Some webviews send neither header; the Lazycat login cookie is what really gates this.
                 origin = self.headers.get('Origin') or self.headers.get('Referer') or ''
@@ -435,6 +436,15 @@ def make_handler(K):
                 if u.path == '/drafts/dismiss':
                     if kid.isdigit():
                         draft_dismiss(int(kid))
+                    return self.redirect(self.headers.get('Referer') or '/')
+                if u.path == '/wx/sendq/dismiss':
+                    if kid.isdigit() and os.path.exists(sendq.PATH):
+                        sendq.dismiss(int(kid))
+                    return self.redirect(self.headers.get('Referer') or '/')
+                if u.path == '/wx/sendq/clear':
+                    if os.path.exists(sendq.PATH):
+                        n = sendq.dismiss_finished(f.get('chat', [''])[0] or None)
+                        log('wxsend: closed', n, 'finished jobs on the page')
                     return self.redirect(self.headers.get('Referer') or '/')
                 if ctx.APIKEYS.revoke(kid):
                     log('apikey: revoked', kid)

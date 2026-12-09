@@ -250,17 +250,32 @@ class X:
         import wxdbus
         return wxdbus.activate_tray()
 
-    def popup(self, main):
-        """WeChat's search-result popup: a viewable wechat window other than the main one. None if there is none."""
+    def popups(self, main):
+        """Viewable wechat windows other than the main one, larger than 200x200 (search results, sticker suggestions,
+        dialogs): [(window, (root x, root y, w, h), WM_CLASS)], top of the stack last."""
+        out = []
         for frame in self.tree(self.root)[1]:
             if self.attrs(frame)['map'] != 2:
                 continue
             for w in [frame] + self.tree(frame)[1]:
-                if w != main and (self.prop(w, 'WM_CLASS') or b'').startswith(b'wechat\0') and self.attrs(w)['map'] == 2:
+                if w == main:
+                    continue
+                cls = self.prop(w, 'WM_CLASS') or b''
+                if cls.startswith(b'wechat\0') and self.attrs(w)['map'] == 2:
                     g = self.geom(w)
                     if g[2] > 200 and g[3] > 200:
-                        return w
-        return None
+                        out.append((w, self.rect(w), cls))
+        return out
+
+    def popup(self, main):
+        """The first such window (WeChat's search-result popup while searching). None if there is none."""
+        p = self.popups(main)
+        return p[0][0] if p else None
+
+    def rect(self, win):
+        """(root x, root y, width, height) of a window."""
+        g = self.geom(win)
+        return self.to_root(win, 0, 0) + (g[2], g[3])
 
     def activate(self, win):
         """Ask the window manager (xpra) to raise and focus the window."""
@@ -270,22 +285,33 @@ class X:
         self._send(42, struct.pack('<II', win, 0), minor=1)                       # SetInputFocus(win, time 0), revert to pointer root
         self.sync()
 
-    def covered_at(self, win, x, y):
-        """True if another viewable window is stacked above `win`'s top-level frame at window point (x, y)."""
+    def covering(self, win, x, y):
+        """What is stacked above `win`'s top-level frame at window point (x, y): (window, (x, y, w, h), WM_CLASS of it
+        or of its first child that has one), or None if nothing is. ('not_top', ...) if the frame is not a top level."""
         rx, ry = self.to_root(win, x, y)
         frame, p = win, self.tree(win)[0]
         while p and p != self.root:
             frame, p = p, self.tree(p)[0]
         kids = self.tree(self.root)[1]
         if frame not in kids:
-            return True
+            return ('not_top', (rx, ry, 0, 0), b'')
         for k in kids[kids.index(frame) + 1:]:
             if self.attrs(k)['map'] != 2:
                 continue
             gx, gy, gw, gh = self.geom(k)
             if gw > 2 and gh > 2 and gx <= rx < gx + gw and gy <= ry < gy + gh:
-                return True
-        return False
+                cls = self.prop(k, 'WM_CLASS') or b''
+                if not cls:
+                    for c in self.tree(k)[1]:
+                        cls = self.prop(c, 'WM_CLASS') or b''
+                        if cls:
+                            break
+                return (k, (gx, gy, gw, gh), cls)
+        return None
+
+    def covered_at(self, win, x, y):
+        """True if another viewable window is stacked above `win`'s top-level frame at window point (x, y)."""
+        return self.covering(win, x, y) is not None
 
     def image(self, win):
         x, y, w, h = self.geom(win)

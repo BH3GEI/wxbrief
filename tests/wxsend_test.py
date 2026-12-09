@@ -65,6 +65,9 @@ class FakeWeChat:
         self.func_disc = True
         self.on_paste = None                # hook: called after a paste
         self.keys = []
+        self.pop_rect = (100, 100, PW, PH)  # where the popup is (root = main window coordinates here)
+        self.pop_class = b'wechat\0wechat\0'
+        self.paste_failed_once = False
 
     # wxgui.X interface
     def main_window(self): return None if self.hidden else self.window
@@ -73,6 +76,10 @@ class FakeWeChat:
     def popup(self, main): return POP if self.popup_open else None
     def activate(self, win): pass
     def covered_at(self, win, x, y): return self.covered
+    def covering(self, win, x, y): return (99, (0, 0, W, H), b'xterm\0XTerm\0') if self.covered else None
+    def popups(self, main): return [(POP, self.pop_rect, self.pop_class)] if self.popup_open else []
+    def rect(self, win): return self.pop_rect if win == POP else (0, 0, W, H)
+    def to_root(self, win, x, y): return (self.pop_rect[0] + x, self.pop_rect[1] + y) if win == POP else (x, y)
     def pump(self, s): pass
     def set_clipboard(self, t): self.clip = t
     def clear_clipboard(self): self.clip = None
@@ -304,7 +311,10 @@ try:
         fw.popup_open = True; fw.sticky_popup = True
     f.on_paste = pop_up
     r = run(f, '程思哲')
-    check('a popup appears before Enter: aborted, nothing sent', r[:2] == ('abort', 'covered') and f.sent == [], r)
+    check('a big popup appears before 发送: aborted (popup), nothing sent', r[:2] == ('abort', 'popup') and f.sent == [] and f.send_clicks == 0, r)
+    check('big popup: our pasted text taken out again, note says so', f.inputs.get('程思哲') == '' and '已从输入框清掉' in r[2]
+          and '留在输入框里' not in r[2], (f.inputs, r))
+    check('popup note names its size and class', '700x900' in r[2] and 'wechat' in r[2], r)
     f = FakeWeChat(current='小王'); f.popup_open = True
     check('a leftover popup is closed first, then sent', run(f, '程思哲')[0] == 'submitted' and f.sent == [('程思哲', '你好，测试')])
     f = FakeWeChat(current='小王'); f.popup_open = True; f.sticky_popup = True
@@ -409,6 +419,63 @@ try:
     f.on_paste = cover_late
     r = run(f, '程思哲')
     check('button covered after the paste: aborted, not clicked', r[:2] == ('abort', 'covered') and f.send_clicks == 0 and f.sent == [], r)
+    check('covered: names what covers it; text left (box covered, not touched)', 'XTerm' not in r[2] and 'xterm' in r[2]
+          and f.inputs.get('程思哲') == '你好，测试' and '没能清掉' in r[2], (r, f.inputs))
+
+    # ---- WeChat's sticker suggestion strip next to the input box: let through
+    STICKER = (LIST_R + 40, INPUT_LINE - 150, 430, 200)
+    def sticker(fw):
+        fw.popup_open = True; fw.sticky_popup = True; fw.pop_rect = STICKER
+    f = FakeWeChat(current='程思哲'); f.on_paste = sticker
+    logs = []
+    try:
+        r = wxsend.Sender(f, ocr=f.ocr, sleep=lambda s: None, log=lambda *a: logs.append(' '.join(map(str, a))),
+                          shots=TMP + '/shots').run({'id': 1, 'chat_name': '程思哲', 'text': '哈哈'})
+    except wxsend.Abort as e:
+        r = ('abort', e.code, e.note)
+    check('sticker suggestion popup near the input box: sent', r[0] == 'submitted' and f.sent == [('程思哲', '哈哈')], r)
+    check('sticker popup logged with size, position and class', any('harmless' in l and '430x200' in l and 'wechat' in l for l in logs), logs)
+    mx = (0, 0, 1400, 900); btn = ((BTN[0] + BTN[2]) // 2, (BTN[1] + BTN[3]) // 2)
+    check('harmless rule: small, lower half, clear of the button', wxsend.harmless_popup(mx, STICKER, btn))
+    check('harmless rule: over the 发送 button -> blocking', not wxsend.harmless_popup(mx, (btn[0] - 100, btn[1] - 100, 300, 200), btn))
+    check('harmless rule: just next to the button (inside the margin) -> blocking',
+          not wxsend.harmless_popup(mx, (btn[0] + 5, btn[1] - 150, 300, 300), btn))
+    check('harmless rule: too wide -> blocking', not wxsend.harmless_popup(mx, (400, 600, 700, 200), btn))
+    check('harmless rule: too tall -> blocking', not wxsend.harmless_popup(mx, (400, 450, 300, 400), btn))
+    check('harmless rule: upper half (search results) -> blocking', not wxsend.harmless_popup(mx, (90, 90, 400, 300), btn))
+    check('harmless rule: real 12-09 geometry (main 2288x1492 @343,343, strip 704x328 @900,1582, button 2540,1771)',
+          wxsend.harmless_popup((343, 343, 2288, 1492), (900, 1582, 704, 328), (2540, 1771)))
+    f = FakeWeChat(current='程思哲')
+    def strip_on_button(fw):
+        fw.popup_open = True; fw.sticky_popup = True; fw.pop_rect = (BTN[0] - 200, BTN[1] - 150, 400, 210)
+    f.on_paste = strip_on_button
+    r = run(f, '程思哲')
+    check('small popup over the button: aborted (popup), not clicked, text taken out', r[:2] == ('abort', 'popup') and f.send_clicks == 0
+          and f.inputs.get('程思哲') == '', (r, f.inputs))
+    f = FakeWeChat(current='程思哲')
+    def other_window(fw): fw.window = 7
+    f.on_paste = other_window
+    r = run(f, '程思哲')
+    check('main window replaced after the paste: window_changed, not clicked, not touched', r[:2] == ('abort', 'window_changed')
+          and f.send_clicks == 0 and f.inputs.get('程思哲') == '你好，测试', (r, f.inputs))
+
+    # ---- leftover text: an abort after our own paste must not block the next job
+    f = FakeWeChat(current='程思哲'); f.button_shown = False
+    r = run(f, '程思哲')
+    check('no 发送 button: text taken out again', r[:2] == ('abort', 'no_send_button') and f.inputs.get('程思哲') == '' and '已从输入框清掉' in r[2], (r, f.inputs))
+    r = run(f, '程思哲')
+    check('the next job on the same chat is not blocked by our leftover (input_busy)', r[:2] == ('abort', 'no_send_button'), r)
+    f.button_shown = True
+    r = run(f, '程思哲')
+    check('...and goes out once the button is back', r[0] == 'submitted' and f.sent == [('程思哲', '你好，测试')], r)
+    f = FakeWeChat(current='程思哲')
+    pastes = []
+    def retitle(fw):
+        fw.titles['程思哲'] = '别人'
+    f.on_paste = retitle
+    r = run(f, '程思哲')
+    check('title changed after the paste: text NOT touched (it may be another chat)', r[:2] == ('abort', 'title_changed')
+          and f.inputs.get('程思哲') == '你好，测试' and 'ctrl+a' not in f.keys, (r, f.keys))
     f = FakeWeChat(current='程思哲')
     big = wxgui.Image(W, H, bytes(f.image(1).rgb))
     px = bytearray(big.rgb)
@@ -474,6 +541,15 @@ try:
     sendq.verify_pass(lambda r: 77 if r['id'] == b else None, now=time.time() + 60)
     st = sendq.get(b)
     check('late confirmation turns uncertain into sent', st['status'] == 'sent' and st['msg_id'] == 77 and '迟到' in (st.get('note') or ''), st)
+    q = sendq.enqueue('wxid_a', '小王', '还在排队', 'approved')['job_id']
+    check('dismiss: a queued job cannot be hidden', not sendq.dismiss(q) and q in [x['job_id'] for x in sendq.recent(shown=True)])
+    check('dismiss: one finished job hidden', sendq.dismiss(a) and a not in [x['job_id'] for x in sendq.recent(shown=True)])
+    check('dismiss: the record stays (API list, get)', a in [x['job_id'] for x in sendq.recent()] and sendq.get(a)['status'] == 'sent')
+    check('dismiss twice: no-op', not sendq.dismiss(a))
+    check('clear finished: hides the rest, keeps the queued one', sendq.dismiss_finished() == 1
+          and [x['job_id'] for x in sendq.recent(shown=True)] == [q])
+    c = sendq.conn(); c.execute("update send_queue set state='failed' where id=?", (q,)); c.commit(); c.close()
+    check('clear finished for another chat leaves this one', sendq.dismiss_finished('wxid_zz') == 0 and sendq.dismiss_finished('wxid_a') == 1)
 
     # ---- the sender loop (fake window), restart recovery
     os.remove(sendq.PATH)
@@ -660,6 +736,21 @@ try:
     c.execute("update send_queue set state='failed', phase=null where state in ('queued','sending')"); c.commit(); c.close()
     frag = urllib.request.urlopen(B + '/wx/sendq?c=wxid_b').read().decode()
     check('status fragment: sent, polling stops', '已发出' in frag and 'data-live' not in frag, frag[:300])
+    check('finished cards have a close button and a clear-all button', f'name="id" value="{jid2}"' in frag
+          and 'action="/wx/sendq/dismiss"' in frag and 'action="/wx/sendq/clear"' in frag and 'name="chat" value="wxid_b"' in frag)
+    req = urllib.request.Request(B + '/wx/sendq/dismiss', data=urllib.parse.urlencode({'id': jid2}).encode(),
+                                 headers={'Origin': 'https://evil.example'}, method='POST')
+    try:
+        urllib.request.urlopen(req); check('dismiss from another origin refused (CSRF)', False)
+    except urllib.error.HTTPError as e:
+        check('dismiss from another origin refused (CSRF)', e.code == 403 and jid2 in [x['job_id'] for x in sendq.recent(shown=True)])
+    code, body = form('/wx/sendq/dismiss', id=str(jid2))
+    frag = urllib.request.urlopen(B + '/wx/sendq?c=wxid_b').read().decode()
+    check('closed card gone from the page, record kept', code == 303 and f'value="{jid2}"' not in frag
+          and call(f'/api/send_status/{jid2}')[1]['status'] == 'sent', frag[:300])
+    code, body = form('/wx/sendq/clear')
+    page = urllib.request.urlopen(B + '/').read().decode()
+    check('clear all finished: the home page block is gone', code == 303 and 'id="sendq"' not in page and len(call('/api/send_status')[1]) > 0)
     os.remove(sendq.ALIVE)
     real_lazy = api.runenv.LAZYCAT; api.runenv.LAZYCAT = False
     h = urllib.request.urlopen(B + '/chat?c=wxid_b').read().decode()

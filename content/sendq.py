@@ -52,6 +52,12 @@ def conn(path=None):
         msg_id int, error text, shot text, note text);
     create index if not exists send_queue_state on send_queue(state, id);
     ''')
+    if 'dismissed' not in {r[1] for r in c.execute('pragma table_info(send_queue)')}:
+        try:
+            c.execute('alter table send_queue add column dismissed real')     # hidden from the page; the row stays
+            c.commit()
+        except sqlite3.OperationalError:            # another process added it first
+            pass
     return c
 
 
@@ -162,12 +168,45 @@ def get(jid):
         c.close()
 
 
-def recent(chat=None, limit=10):
+FINAL = ('sent', 'failed', 'uncertain')
+
+
+def recent(chat=None, limit=10, shown=False):
+    """Newest jobs first. shown=True leaves out the ones dismissed on the page (the API still lists them)."""
     c = conn()
     try:
-        w, a = ('where chat=?', [chat]) if chat else ('', [])
+        cond, a = (['chat=?'], [chat]) if chat else ([], [])
+        if shown:
+            cond.append('dismissed is null')
+        w = ('where ' + ' and '.join(cond)) if cond else ''
         rows = c.execute(f'select * from send_queue {w} order by id desc limit ?', a + [limit]).fetchall()
         return [public(r, position(c, r['id']) if r['state'] == 'queued' else None) for r in rows]
+    finally:
+        c.close()
+
+
+def dismiss(jid, now=None):
+    """Hide one finished job (sent / failed / uncertain) from the page. Jobs still queued or sending stay.
+    The row is kept as the record of what was sent. True if it was hidden."""
+    c = conn()
+    try:
+        n = c.execute(f"update send_queue set dismissed=? where id=? and dismissed is null and state in {FINAL}",
+                      (now or time.time(), jid)).rowcount
+        c.commit()
+        return n > 0
+    finally:
+        c.close()
+
+
+def dismiss_finished(chat=None, now=None):
+    """Hide every finished job (of one chat, or all). Returns how many were hidden."""
+    c = conn()
+    try:
+        w, a = (' and chat=?', [chat]) if chat else ('', [])
+        n = c.execute(f"update send_queue set dismissed=? where dismissed is null and state in {FINAL}{w}",
+                      [now or time.time()] + a).rowcount
+        c.commit()
+        return n
     finally:
         c.close()
 

@@ -301,6 +301,39 @@ def tesseract(img, psm=None):
         os.remove(path)
 
 
+# ---------------- windows over the main one at the 发送 click ----------------
+# WeChat opens small windows of its own next to the input box while text is in it: typing or pasting a word such as
+# a common word such as "哈哈" shows a sticker suggestion strip (按"向下"键选择表情, 704x328 on the cloud WeChat, just above the input
+# box, keyboard focus stays in the box). A click on 发送 with it open sends the text as typed (tested on 文件传输助手).
+# Such a window is let through only when it is small, sits in the lower half of the main window and is clear of the
+# button; anything else (search results, a dialog, a big panel) still stops the send.
+POP_MAX_W, POP_MAX_H = 0.45, 0.40      # of the main window
+POP_BTN_MARGIN = 12                     # px around the button's centre that must be free
+
+
+def harmless_popup(main, pop, btn):
+    """main, pop: (root x, root y, w, h); btn: the 发送 button's centre in root coordinates. True for a small window
+    near the input box that does not reach the button."""
+    mx, my, mw, mh = main
+    px, py, pw, ph = pop
+    bx, by = btn
+    m = POP_BTN_MARGIN
+    if pw > mw * POP_MAX_W or ph > mh * POP_MAX_H:
+        return False
+    if py < my + mh // 2:
+        return False
+    if px - m <= bx < px + pw + m and py - m <= by < py + ph + m:
+        return False
+    return True
+
+
+def _desc(w):
+    """(window, (x, y, w, h), WM_CLASS) -> a short text for logs and notes."""
+    win, (x, y, ww, hh), cls = w
+    name = (cls or b'').split(b'\0')[0].decode('latin1', 'replace') or '?'
+    return f'{name} {ww}x{hh} @({x},{y}) id={win}'
+
+
 # ---------------- one job ----------------
 class Sender:
     def __init__(self, gui, ocr=tesseract, sleep=None, log=print, shots=None):
@@ -456,6 +489,86 @@ class Sender:
             raise Abort('title_mismatch', f'打开的聊天标题是「{got}」，不是「{name}」，没有发送')
         return img, lay
 
+    def _before_click(self, win, want, name):
+        """After the paste: the text is in the box, the title is still the chat, the 发送 button is there and free.
+        Returns the button's centre and the layout read after the paste. Raises Abort."""
+        self.sleep(0.8)
+        img, lay = self._look(win)
+        if not has_ink(img, lay.input_box, lay.chat_bg):
+            raise Abort('paste_failed', '文字没有粘贴进输入框，没有发送')
+        ok, got = self._title_ok(img, lay, want)
+        if not ok:
+            raise Abort('title_changed', f'粘贴后标题变成了「{got}」，没有发送（文字可能留在输入框里）')
+        # the last step is a click on WeChat's own 发送 button (never Enter): it must be there, green, read 发送,
+        # uncovered, in the same main window, no popup other than a harmless one near the input box
+        btn = send_button(img, lay)
+        if not btn:
+            raise Abort('no_send_button', '没找到绿色的「发送」按钮，没有发送（文字留在输入框里）')
+        (bx0, by0, bx1, by1), centre = btn
+        label = norm_name(self.ocr(whiten(img.crop(bx0 + 2, by0 + 2, bx1 - 2, by1 - 2))))
+        if label not in ('发送', '发送s'):          # some builds show the shortcut: 发送(S)
+            raise Abort('no_send_button', f'按钮上的字是「{label}」而不是「发送」，没有发送（文字留在输入框里）')
+        self._check_clear(win, centre)
+        return centre, lay
+
+    def _check_clear(self, win, centre):
+        """Right before the click: the same main window, nothing stacked on the button, no popup other than a harmless
+        one near the input box (see harmless_popup). Each case has its own code and a detailed log line."""
+        now = self.g.main_window()
+        if now != win:
+            self.log(f'sender: main window changed before 发送: was {win}, now {now}')
+            raise Abort('window_changed', '点「发送」前微信主窗口变了（被关掉、隐藏或重开），没有发送')
+        cov = self.g.covering(win, *centre)
+        if cov:
+            self.log('sender: 发送 button covered by', _desc(cov))
+            raise Abort('covered', f'点「发送」前「发送」按钮被别的窗口挡住了（{_desc(cov)}），没有发送')
+        pops = self.g.popups(win)
+        if pops:
+            main = self.g.rect(win)
+            btn = self.g.to_root(win, *centre)
+            for p in pops:
+                ok = harmless_popup(main, p[1], btn)
+                self.log('sender: popup at 发送', _desc(p), 'main', main, 'button', btn, 'harmless' if ok else 'blocking')
+                if not ok:
+                    raise Abort('popup', f'点「发送」前微信开着弹出窗口（{_desc(p)}，主窗口 {main[2]}x{main[3]}），没有发送')
+
+    def _undo_paste(self, win, want):
+        """Take our own pasted text out of the input box: only in the same main window, with the title still the
+        chat we pasted into and the box not covered. True if the box is empty afterwards."""
+        try:
+            if self.g.main_window() != win:
+                return False
+            img, lay = self._look(win)
+            if not lay.chat_open or not self._title_ok(img, lay, want)[0]:
+                return False
+            if not has_ink(img, lay.input_box, lay.chat_bg):
+                return True
+            if self.g.covered_at(win, *lay.input_click):
+                return False
+            self.g.click(win, *lay.input_click)
+            self.sleep(0.3)
+            self.g.key('ctrl', 'a'); self.sleep(0.4); self.g.key('backspace'); self.sleep(0.5)
+            img, lay = self._look(win)
+            done = not has_ink(img, lay.input_box, lay.chat_bg)
+            self.log('sender: pasted text taken out again' if done else 'sender: pasted text could not be taken out')
+            return done
+        except Exception as e:
+            self.log('sender: undo paste failed', repr(e))
+            return False
+        finally:
+            try:
+                self.g.clear_clipboard()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _note_undo(note, done):
+        if done:
+            return note.replace('（文字留在输入框里）', '').replace('（文字可能留在输入框里）', '') + '；刚粘贴的文字已从输入框清掉'
+        if '输入框里' in note:
+            return note
+        return note + '（刚粘贴的文字没能清掉，留在输入框里）'
+
     def run(self, job, before_send=None, dry=False):
         """Returns ('submitted', ts_before, note, shot) or ('checked', ...) for a dry run. Raises Abort."""
         name, text = job['chat_name'] or '', job['text']
@@ -470,24 +583,17 @@ class Sender:
         self.sleep(0.3)
         self.g.set_clipboard(text)
         self.g.key('ctrl', 'v')
-        self.sleep(0.8)
-        img, lay = self._look(win)
-        if not has_ink(img, lay.input_box, lay.chat_bg):
-            raise Abort('paste_failed', '文字没有粘贴进输入框，没有发送')
-        ok, got = self._title_ok(img, lay, want)
-        if not ok:
-            raise Abort('title_changed', f'粘贴后标题变成了「{got}」，没有发送（文字可能留在输入框里）')
-        # the last step is a click on WeChat's own 发送 button (never Enter): it must be there, green, read 发送,
-        # uncovered, in the same main window with no popup over it
-        btn = send_button(img, lay)
-        if not btn:
-            raise Abort('no_send_button', '没找到绿色的「发送」按钮，没有发送（文字留在输入框里）')
-        (bx0, by0, bx1, by1), centre = btn
-        label = norm_name(self.ocr(whiten(img.crop(bx0 + 2, by0 + 2, bx1 - 2, by1 - 2))))
-        if label not in ('发送', '发送s'):          # some builds show the shortcut: 发送(S)
-            raise Abort('no_send_button', f'按钮上的字是「{label}」而不是「发送」，没有发送（文字留在输入框里）')
-        if self.g.main_window() != win or self.g.covered_at(win, *centre) or self.g.popup(win):
-            raise Abort('covered', '点「发送」前微信窗口变了、被挡住或有弹出窗口，没有发送（文字留在输入框里）')
+        try:
+            centre, lay = self._before_click(win, want, name)
+        except Abort as e:
+            # the box was empty before our paste: whatever is in it now is our text. Take it out again so it does not
+            # stay as a draft and block the next job (user_typing / input_busy).
+            if e.code != 'paste_failed':
+                e.note = self._note_undo(e.note, self._undo_paste(win, want))
+            raise
+        except Exception:
+            self._undo_paste(win, want)
+            raise
         ts = int(time.time())
         if before_send:
             before_send(ts)

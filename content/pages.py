@@ -49,15 +49,19 @@ VIA_TEXT = {'allowlist': '白名单', 'approved': '你确认的', 'page': '网�
 SENDQ_TEXT = {'queued': '排队中', 'sending': '发送中', 'sent': '已发出', 'uncertain': '不确定', 'failed': '未发出'}
 
 def sendq_html(chat=None):
-    """Recent WeChat send jobs (last 24 hours), newest first."""
+    """Recent WeChat send jobs (last 24 hours), newest first. Finished ones can be closed (one, or all at once);
+    closing only hides them here, the job record stays."""
     if not os.path.exists(sendq.PATH):
         return ''
-    jobs = [j for j in sendq.recent(chat, 8) if j['created'] > time.time() - 86400]
+    jobs = [j for j in sendq.recent(chat, 8, shown=True) if j['created'] > time.time() - 86400]
     if not jobs:
         return ''
     live = any(j['status'] in ('queued', 'sending') or (j['status'] == 'uncertain' and j['created'] > time.time() - sendq.LATE_SECS - 120)
                for j in jobs)
-    out = [f'<div class="drafts" id="sendq"{" data-live=1" if live else ""}><h4 class="dh">微信发送 <span class="sub">最近 24 小时</span></h4>']
+    hc = f'<input type="hidden" name="chat" value="{html.escape(chat, quote=True)}">' if chat else ''
+    clear = ('<form class="inline" method="post" action="/wx/sendq/clear" style="float:right">' + hc +
+             '<button type="submit">清空已结束</button></form>') if any(j['status'] in sendq.FINAL for j in jobs) else ''
+    out = [f'<div class="drafts" id="sendq"{" data-live=1" if live else ""}><h4 class="dh">微信发送 <span class="sub">最近 24 小时</span>{clear}</h4>']
     for j in jobs:
         st = SENDQ_TEXT.get(j['status'], j['status'])
         if j['status'] == 'queued':
@@ -66,7 +70,10 @@ def sendq_html(chat=None):
             st += '（核对中）'
         cls = ' class="err"' if j['status'] in ('failed', 'uncertain') else ''
         shot = f' <a class="file" href="/wx/shot/{j["job_id"]}">截图</a>' if j.get('screenshot') else ''
-        out.append(f'<div class="draft"><div class="sub">给 {html.escape(j["chat_name"] or j["chat"])} · {fmt(j["created"])} · '
+        close = (f'<form class="inline" method="post" action="/wx/sendq/dismiss" style="float:right">'
+                 f'<input type="hidden" name="id" value="{j["job_id"]}"><button type="submit" title="不再显示这条">关闭</button></form>'
+                 ) if j['status'] in sendq.FINAL else ''
+        out.append(f'<div class="draft">{close}<div class="sub">给 {html.escape(j["chat_name"] or j["chat"])} · {fmt(j["created"])} · '
                    f'{VIA_TEXT.get(j["via"], "你确认的")}</div>'
                    f'<div><b{cls}>{st}</b>{shot}</div>'
                    + (f'<div class="sub">{html.escape(j["note"])}</div>' if j.get('note') else '') + '</div>')
