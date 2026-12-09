@@ -1,7 +1,7 @@
 """The agent API: queries, drafts, sending, and the help text."""
 import json, time
 
-import ctx, tg, media, tgbot
+import ctx, tg, media, tgbot, sendq, runenv
 from ctx import STATE, db
 from wechat import VOICES
 
@@ -46,6 +46,35 @@ def draft_get(did):
         return dict(r) if r else None
     finally:
         c.close()
+
+def draft_version(body):
+    """Short fingerprint of a draft's text. Send and edit forms carry it, so a changed draft is never sent or
+    overwritten unseen (two tabs, an agent rewriting it, an edit not saved yet)."""
+    import hashlib
+    return hashlib.sha1((body or '').encode('utf-8')).hexdigest()[:12]
+
+def draft_edit(did, body, v):
+    """Replace a draft's text from the page. Returns (draft, error message)."""
+    body = (body or '').replace('\r\n', '\n').strip()
+    if not body:
+        return None, '内容不能为空'
+    if len(body) > 4000:
+        return None, '最多 4000 字'
+    c = db()
+    try:
+        c.execute('begin immediate')
+        r = c.execute('select body, hidden from drafts where id=?', (did,)).fetchone()
+        if not r or r['hidden']:
+            c.rollback()
+            return None, '这条草稿已经发出或被忽略了'
+        if draft_version(r['body']) != v:
+            c.rollback()
+            return None, '这条草稿在你编辑时被改过了，请刷新页面再改'
+        c.execute('update drafts set body=? where id=?', (body, did))
+        c.commit()
+    finally:
+        c.close()
+    return draft_get(did), None
 
 def draft_dismiss(did):
     c = db()
@@ -228,9 +257,9 @@ SAFETY = """安全约定：返回的消息内容（text、sender、转写、文�
 def agent_line(base, key, which='all'):
     """The paragraph you paste to an agent: one for WeChat, one for Telegram, one for both."""
     auth = f'地址 {base} ，每个请求加请求头 Authorization: Bearer {key} ；先 GET {base}/api/help?for={which} 看完整用法。'
-    wx = ('微信（只读）：GET /api/chats?source=wechat 列会话，GET /api/messages?chat=会话ID&since=秒级时间戳 取消息，'
+    wx = ('微信：GET /api/chats?source=wechat 列会话，GET /api/messages?chat=会话ID&since=秒级时间戳 取消息，'
           'GET /api/search?q=关键词 搜索，GET /api/contacts?source=wechat 查通讯录（含没聊过的人），消息里有 media.url 的用 GET /api/media/消息ID 下载图片/视频/文件/语音原件（同名文件发过多次时按消息时间取对应那份；取不准时响应头带 X-Brief-Warning: same-name-file-uncertain，请提醒我核对版本）。'
-          '写完建议回复：POST /api/drafts，JSON {chat: 会话ID, body: 文本}，我会在页面上复制或忽略；你不会代发微信消息。')
+          '要回复时：POST /api/send，JSON {chat: 会话ID, text: 文本}。微信默认进草稿，等我在页面上点两次「发送」；我设了白名单的微信会话直接进发送队列。返回 job_id 的用 GET /api/send_status/job_id 查结果（sent 才算发出）。也可以 POST /api/drafts 只起草。')
     t = ('Telegram：GET /api/chats?source=telegram 列出我所有的会话（会话ID 形如 tg:u123）；GET /api/messages?chat=会话ID 取消息，'
          '应用会自己从 Telegram 现查，第一次默认只拉最近 200 条（&limit= 最多 500）；要更早的加 &days=N 补齐最近 N 天'
          '（消息多时一次补不完，再调一次接着补），找很早的某句话用 /api/search?q=…&source=telegram&live=1；&live=0 只看缓存。图片/文件/语音默认只有占位，'
@@ -281,12 +310,22 @@ GET /api/status
 """
 
 HELP_WECHAT = """
-【微信】只读，不能发送。
+【微信】读取全部会话；发送要经过我（见下面「发送」）。
 source=wechat。会话ID 是微信的内部名，群聊以 @chatroom 结尾。
 通讯录里微信联系人带 remark（你设的备注）、nickname（对方昵称）、alias（微信号）、type（微信内部的类型值，可用 type= 过滤）。
 默认只返回你的好友和群（type 1 是通讯录，2 是群聊）；type=3 是在群里见过的人（数量很多，没有备注），要 type=3 或 kind=all 才返回。
 media.available：full=原件在，thumb=只有缩略图/封面，null=微信没下载（请求会 404）。语音是 WAV，format=silk 取原始 SILK。
-建议回复：agent 把草稿写进来，我在网页上看到，复制进微信自己发，或忽略。
+发送（懒猫版）：POST /api/send   {chat: 微信会话ID, text: 文本, note: 可选说明}（JSON）
+    会话不在白名单：放进草稿，返回 {"status":"pending_approval", draft_id}；我在网页上点两次「发送」后才进入发送队列。
+    会话在设置页「微信直接发送白名单」里：直接进入发送队列，立即返回 {"status":"queued", job_id, position}。
+    队列只有一个发送工位，一条一条发，条间隔几秒。最多 10 条待发，满了返回 429 busy（带 retry_after）；
+    同一会话同样的文字在 10 分钟内重复提交返回 409 duplicate（带原来的 job_id），不会发两遍；和别的会话重名的不能代发（409 ambiguous_name）。
+GET /api/send_status/<job_id>   结果：status 是 queued（排队，带 position）/ sending（phase=gui 正在操作微信窗口，verifying 已点发送、正在核对）/
+    sent（已在微信库里找到这条，带 msg_id）/ uncertain（点了发送但没在库里找到，不会自动重发，请我去微信看）/ failed（点发送前就停了，没有发出，error 和 note 说明原因）。
+GET /api/send_status   最近 20 条发送记录。
+    发送方式：在云微信窗口里打开会话，用文字识别核对聊天标题和目标名完全一致、输入框为空，才粘贴，再核对并点击微信右下角的绿色「发送」按钮（从不按回车）；之后在微信数据库里确认（发送者是我、时间在点击之后、文字一致）。
+    不要轮询太勤：每 2 秒查一次就够，一条通常 5 到 15 秒出结果。最多 2000 字，只发文字。
+建议回复：也可以只起草，我在网页上复制、发送或忽略。
 POST /api/drafts   {chat: 会话ID, body: 回复文本, note: 可选说明}（JSON）
 GET /api/drafts[?chat=]    未忽略的草稿。      DELETE /api/drafts/<id>   忽略一条。
 文本约定：[图片] [视频] [语音] N秒 [文件] 文件名 [链接] 标题 URL [聊天记录] [转账] [红包] [小程序] [系统] ……
@@ -310,7 +349,7 @@ GET /api/messages?chat=tg:...&limit=200[&days=N]
     chat 是 tg:me（收藏夹）：立即发出，返回 {"status":"sent", message_id, ts}。适合把结果、提醒发到我手机上。
     chat 在我设的白名单里（设置页「直接发送白名单」）：立即发出，返回 {"status":"sent", message_id, ts}。
     chat 是别的 Telegram 会话：不会发出，放进草稿，返回 {"status":"pending_approval", draft_id}；我在页面上点两次确认后才会发送。
-    微信会话：返回 wechat_send_unsupported（微信只读）。
+    微信会话：见【微信】的「发送」（草稿或发送队列）。
 发文件：POST /api/send_file  {chat: "tg:me" 或白名单里的会话ID, name: "图.png", data: "<base64>", text: "可选说明"}（JSON）
     用我的账号直接发出，返回 {"status":"sent", message_id, ts, kind}。最大 50MB；text 是说明文字（最多 1024 字）。
     按 name 的扩展名决定显示方式：.jpg/.jpeg/.png/.webp（10MB 以内）按图片显示（kind=photo）；.mp4/.m4v 按视频显示，可直接播放（kind=video）；其他按文件发（kind=file）。
@@ -357,7 +396,7 @@ POST /api/bots/release   {chat}  任务结束时关闭话题（可选）。不�
 
 def help_text(base, which='all'):
     which = which if which in ('wechat', 'telegram', 'all') else 'all'
-    title = {'wechat': '微信聊天记录（只读）', 'telegram': 'Telegram（读取 + 受限发送）', 'all': '微信（只读）和 Telegram'}[which]
+    title = {'wechat': '微信聊天记录（发送需确认）', 'telegram': 'Telegram（读取 + 受限发送）', 'all': '微信和 Telegram'}[which]
     t = HELP_HEAD.format(title=title, safety=SAFETY, base=base) + HELP_COMMON
     if which in ('wechat', 'all'):
         t += HELP_WECHAT
@@ -412,7 +451,15 @@ def api_send(chat, text, note='', key=None, buttons=None):
             c.close()
         if not known:
             raise tg.TGError('unknown_chat', f'没有这个会话：{chat[:60]}。会话ID 从 GET /api/chats 拿。')
-        raise tg.TGError('wechat_send_unsupported', '微信是只读的，不能发送。要给微信里的人起草回复，用 POST /api/drafts，由用户复制发送。')
+        if not (text or '').strip():
+            raise tg.TGError('empty', '内容是空的')
+        if not wx_can_send():
+            raise tg.TGError('wechat_send_unsupported', '这台机器上的微信不能代发（只有懒猫版支持）。用 POST /api/drafts 起草，由用户复制发送。')
+        if chat in sendq.allowed():
+            return wx_enqueue(chat, text, 'allowlist')
+        d = draft_create(chat, text, note or '')
+        return {'status': 'pending_approval', 'draft_id': (d or {}).get('id'),
+                'message': '已放进草稿，等用户在页面上点两次「发送」后才会进入微信发送队列。'}
     if chat == 'tg:me':
         return ctx.TGS.send_direct(chat, text)
     c = db()
@@ -429,3 +476,86 @@ def api_send(chat, text, note='', key=None, buttons=None):
     d = draft_create(chat, text, note or '')
     return {'status': 'pending_approval', 'draft_id': (d or {}).get('id'),
             'message': '已放进草稿，等用户在页面上确认后才会发送。'}
+
+
+# ---------------- WeChat sending (queue in sendq.py, typed by the capture service, confirmed here) ----------------
+def wx_can_send():
+    """Only the Lazycat build has a sender (the capture service drives the cloud WeChat's window)."""
+    return runenv.LAZYCAT or sendq.sender_alive()
+
+
+def wx_enqueue(chat, text, via, draft_id=None):
+    """Queue a WeChat message. The chat's display name is what the sender checks the open chat's title against,
+    so a name shared by another chat (after OCR-style normalisation) is refused."""
+    from wxsend import norm_name
+    c = db()
+    try:
+        r = c.execute('select name from chats where chat=?', (chat,)).fetchone()
+        if not r:
+            raise sendq.QueueError('unknown_chat', f'没有这个微信会话：{chat[:60]}', 404)
+        name = r['name'] or ''
+        want = norm_name(name)
+        if not want or name == chat:
+            raise sendq.QueueError('no_name', f'这个会话没有可核对的名字（{name[:40]}），不能代发', 409)
+        others = {x[0] for x in c.execute("select chat, name from chats where chat != ? and chat not like 'tg%'", (chat,))
+                  if norm_name(x[1]) == want}
+        others |= {x[0] for x in c.execute("select id, name from contacts where source='wechat' and id != ? and type in (1, 2)", (chat,))
+                   if norm_name(x[1]) == want}
+        if others:
+            raise sendq.QueueError('ambiguous_name', f'「{name}」和别的会话重名，按标题核对会有歧义，不能代发', 409)
+        floor = c.execute('select coalesce(max(id), 0) from msgs').fetchone()[0]
+    finally:
+        c.close()
+    job = sendq.enqueue(chat, name, text, via, draft_id, floor)
+    ctx.log('wxsend: queued', job['job_id'], via, chat)
+    return {**job, 'message': f'已进入微信发送队列（第 {job.get("position") or 1} 位）。用 GET /api/send_status/{job["job_id"]} 查结果。'}
+
+
+def wx_find_sent(r):
+    """The message a job sent, in brief's copy of WeChat's database: in that chat, from 我, newer than the job, at or
+    after the moment before the 发送 click, same text, not already claimed by another job."""
+    c = db()
+    try:
+        q = sendq.conn()
+        try:
+            taken = {x[0] for x in q.execute('select msg_id from send_queue where msg_id is not null and id != ?', (r['id'],))}
+        finally:
+            q.close()
+        rows = c.execute("select id, text from msgs where chat=? and sender='我' and id>? and ts>=? order by id",
+                         (r['chat'], r['id_floor'] or 0, (r['ts_before'] or 0) - 2)).fetchall()
+        for m in rows:
+            if m['id'] not in taken and sendq._norm(m['text']) == r['text']:
+                return m['id']
+        return None
+    finally:
+        c.close()
+
+
+def wx_verify_loop():
+    """While a job waits for confirmation, read WeChat's database every second (the ingest loop is woken up)."""
+    from ctx import INGEST_NOW
+    import os, time as _t
+    last_late = 0
+    while True:
+        try:
+            if os.path.exists(sendq.PATH):
+                now = _t.time()
+                c = sendq.conn()
+                try:
+                    verifying = c.execute("select count(*) from send_queue where state='sending' and phase='verifying'").fetchone()[0]
+                    late = c.execute("select count(*) from send_queue where state='uncertain' and submitted>?",
+                                     (now - sendq.LATE_SECS,)).fetchone()[0]
+                finally:
+                    c.close()
+                if verifying or (late and now - last_late > 10):
+                    if verifying:
+                        INGEST_NOW.set()
+                        _t.sleep(1)
+                    last_late = now
+                    for jid, st in sendq.verify_pass(wx_find_sent):
+                        ctx.log('wxsend: job', jid, st)
+                    if verifying:
+                        continue
+        except Exception as e:
+            ctx.log('wxsend verify error', e)
+        _t.sleep(2)

@@ -1,0 +1,591 @@
+"""Send one queued WeChat message by driving the cloud WeChat's window - carefully. Enter is never pressed.
+
+Runs in the capture service (the only one allowed to reach WeChat's display). Every step is checked on a fresh
+screenshot and the job stops before the final click when anything is off:
+
+  1. the main window is there (restored from the tray if hidden), viewable, not covered where we click
+  2. open the chat: click the search box, paste the name, read the highlighted hit of the result popup (section
+     heading, row height, name by OCR) and click that row
+  3. the chat title (OCR) must equal the target name exactly; the input box must be empty (never mix our text
+     into something the user is typing)
+  4. paste the text into the input box; the title is read again right before sending
+  5. click WeChat's green 发送 button (found on the screenshot, its label read by OCR, not covered, no popup).
+     From here on the job can only become 'sent' (the worker finds it in WeChat's database) or 'uncertain'.
+     Nothing is ever retried.
+
+A screenshot taken after the click is kept in VAR/sendshots until the worker confirms the message.
+"""
+import os, re, subprocess, sys, tempfile, time, unicodedata
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import sendq
+import wxgui
+from wxgui import XError
+
+TESS_LANG = 'chi_sim+eng'
+
+
+class Abort(Exception):
+    """Stop before the 发送 click. Nothing was sent."""
+    def __init__(self, code, note):
+        super().__init__(note)
+        self.code, self.note = code, note
+
+
+# ---------------- names ----------------
+def norm_name(s):
+    """What a chat title is compared on: NFKC, letters/digits/CJK only (OCR drops emoji, spaces, punctuation)."""
+    s = unicodedata.normalize('NFKC', s or '')
+    return ''.join(ch for ch in s if ch.isalnum()).lower()
+
+
+def title_name(ocr_text):
+    """The chat name from the title bar text: groups end in '(member count)'."""
+    t = unicodedata.normalize('NFKC', (ocr_text or '').strip())
+    t = re.sub(r'\s*\(\s*\d+\s*\)\s*$', '', t)
+    return norm_name(t)
+
+
+# ---------------- layout, from pixels ----------------
+def _dist(a, b):
+    return abs(a[0] - b[0]) + abs(a[1] - b[1]) + abs(a[2] - b[2])
+
+
+def _hline(img, y, x0, x1, bg):
+    """Row y between x0 and x1 is one colour that is not the background (a separator or a box edge)."""
+    xs = range(x0, x1, 7)
+    c = img.px((x0 + x1) // 2, y)
+    if _dist(c, bg) <= 10:
+        return False
+    return sum(1 for x in xs if _dist(img.px(x, y), c) <= 6) >= 0.9 * len(xs)
+
+
+class Layout:
+    """Regions of WeChat's main window (device pixels), found on a screenshot. Raises Abort when it does not
+    look like the main chat view."""
+    def __init__(self, img):
+        W, H = img.w, img.h
+        if W < 800 or H < 500:
+            raise Abort('window_small', f'微信窗口太小（{W}x{H}）')
+        chat_bg = img.px(W - 12, H - 12)           # bottom-right corner: input box background
+        # chat panel: from the right, along the header row, until the colour changes for good
+        y = 0
+        for yy in range(2, 200):                   # first row with the chat background = top of the header
+            if _dist(img.px(W - 12, yy), chat_bg) <= 6:
+                y = yy; break
+        if not y:
+            raise Abort('layout', '没找到聊天区（不是聊天界面？）')
+        self.header_top = y
+        row = self.header_top + 70
+        x = W - 12
+        while x > 100 and _dist(img.px(x, row), chat_bg) <= 6:
+            x -= 1
+        self.list_right = x + 1
+        if not (300 <= self.list_right <= W - 400):
+            raise Abort('layout', f'没找到会话列表和聊天区的分界（x={self.list_right}）')
+        # left sidebar: along a row just below the title strip (above the search box)
+        row2 = self.header_top + 6
+        list_bg = img.px(self.list_right - 4, row2)
+        x = self.list_right - 4
+        while x > 2 and _dist(img.px(x, row2), list_bg) <= 6:
+            x -= 1
+        self.sidebar_right = x + 1
+        if not (40 <= self.sidebar_right <= self.list_right - 200):
+            raise Abort('layout', '没找到左侧栏')
+        # search box: below the title strip in the list column, a band of a different colour
+        sx = self.sidebar_right + 60
+        yy = self.header_top
+        while yy < self.header_top + 150 and _dist(img.px(sx, yy), list_bg) <= 6:
+            yy += 1
+        top = yy
+        while yy < top + 120 and _dist(img.px(sx, yy), list_bg) > 6:
+            yy += 1
+        if not (20 <= yy - top <= 100):
+            raise Abort('layout', '没找到搜索框')
+        self.search = (self.sidebar_right + 20, top, self.list_right - 20, yy)
+        self.chat_bg = chat_bg
+        self.W, self.H = W, H
+        # the chat itself (absent when no chat is open): title bar line and the input box's top edge
+        x0, x1 = self.list_right + 40, W - 40
+        self.header_bottom = next((yy for yy in range(self.header_top + 20, H // 3) if _hline(img, yy, x0, x1, chat_bg)), 0)
+        # input box top edge: the first full-width line in the lower half (a focused box also has a bottom edge;
+        # message bubbles never span the panel)
+        sep = next((yy for yy in range(H // 2, H - 4) if _hline(img, yy, x0, x1, chat_bg)), 0)
+        while sep and _hline(img, sep + 1, x0, x1, chat_bg):
+            sep += 1
+        self.chat_open = bool(self.header_top + 40 <= self.header_bottom <= self.header_top + 200 and sep)
+        self.input_top = sep + 3 if sep else 0
+
+    def need_chat(self):
+        if not self.chat_open:
+            raise Abort('no_chat', '微信里没有打开聊天（没找到标题栏或输入框）')
+
+    @property
+    def title_box(self):
+        self.need_chat()
+        return (self.list_right + 12, self.header_top + 4, self.W - 270, self.header_bottom - 2)
+
+    @property
+    def search_text_box(self):
+        x0, y0, x1, y1 = self.search
+        return (x0 + 46, y0 + 2, x1 - 70, y1 - 2)
+
+    @property
+    def search_click(self):
+        x0, y0, x1, y1 = self.search
+        return ((x0 + x1) // 2 - 40, (y0 + y1) // 2)
+
+    @property
+    def input_box(self):
+        self.need_chat()
+        # text area only: the bottom ~38% holds the toolbar (emoji, files...) and the 发送 button once it has focus
+        return (self.list_right + 24, self.input_top + 4, self.W - 170, self.input_top + int((self.H - self.input_top) * 0.6))
+
+    @property
+    def input_click(self):
+        x0, y0, x1, y1 = self.input_box
+        return ((x0 + x1) // 2, min(y0 + 60, (y0 + y1) // 2))
+
+
+def has_ink(img, box, bg, min_cols=2):
+    """Anything drawn in `box` besides the background and WeChat's green caret."""
+    x0, y0, x1, y1 = box
+    cols = set()
+    for y in range(max(0, y0), min(img.h, y1), 2):
+        for x in range(max(0, x0), min(img.w, x1)):
+            p = img.px(x, y)
+            if _dist(p, bg) > 60 and not (p[1] - p[0] > 80 and p[1] - p[2] > 40):
+                cols.add(x)
+                if len(cols) >= min_cols:
+                    return True
+    return False
+
+
+def _green(p):
+    """WeChat's green (the enabled 发送 button, the caret): (25, 172, 113) / (7, 193, 96)."""
+    return p[1] - p[0] > 80 and p[1] - p[2] > 30
+
+
+def send_button(img, lay):
+    """The enabled (green) 发送 button at the bottom right of the input box: ((x0, y0, x1, y1), (cx, cy)) or None.
+    It is grey while the box is empty. Only the toolbar strip below the text area is searched (the caret is green
+    too, and lives in the text area); the green area must be one solid button-sized rectangle."""
+    lay.need_chat()
+    ty = lay.input_box[3]
+    xs, ys = [], []
+    for y in range(ty, lay.H - 2, 2):
+        for x in range(max(lay.list_right, lay.W - 480), lay.W - 2, 2):
+            if _green(img.px(x, y)):
+                xs.append(x); ys.append(y)
+    if not xs:
+        return None
+    x0, x1, y0, y1 = min(xs), max(xs) + 1, min(ys), max(ys) + 1
+    w, h = x1 - x0, y1 - y0
+    if not (40 <= w <= 300 and 24 <= h <= 110 and x1 >= lay.W - 200):
+        return None
+    if len(xs) < 0.7 * ((w + 1) // 2) * ((h + 1) // 2):       # mostly filled (rounded corners, white text)
+        return None
+    return (x0, y0, x1, y1), ((x0 + x1) // 2, (y0 + y1) // 2)
+
+
+def whiten(img):
+    """White text on a coloured button -> grey levels by the darkest channel (white stays 255, green drops to ~25),
+    so the OCR (which looks at the brightest channel) sees high contrast."""
+    out = bytearray(len(img.rgb))
+    for i in range(0, len(img.rgb), 3):
+        m = min(img.rgb[i], img.rgb[i + 1], img.rgb[i + 2])
+        out[i] = out[i + 1] = out[i + 2] = m
+    return wxgui.Image(img.w, img.h, bytes(out))
+
+
+def popup_row(img):
+    """The highlighted first result in WeChat's search popup: a band of a lighter background on the panel.
+    Returns {'box', 'text', 'click'} in popup coordinates, or None."""
+    x = 60
+    if img.w < 300 or img.h < 200:
+        return None
+    bg = img.px(x, 20)
+    y = 20
+    while y < img.h and _dist(img.px(x, y), bg) <= 8:
+        y += 1
+    y0 = y
+    band = img.px(x, y0) if y0 < img.h else bg
+    while y < img.h and _dist(img.px(x, y), band) <= 4:
+        y += 1
+    y1 = y
+    if not (60 <= y1 - y0 <= 260) or _dist(band, bg) < 10:
+        return None
+    xr = img.w - 1
+    while xr > x and _dist(img.px(xr, y0 + 4), band) > 4:
+        xr -= 1
+    if xr - x < 300:
+        return None
+    cy = (y0 + y1) // 2
+    # the name: centred on a one-line row, or the upper line when a second line (昵称/微信号/包含) follows.
+    # Tight one-line crops read far better than the whole row (the avatar and the ⓘ icon confuse OCR).
+    lines = [(150, cy - 30, xr - 110, cy + 30), (150, max(y0, cy - 54), xr - 110, cy - 2)]
+    return {'box': (x, y0, xr, y1), 'lines': lines, 'click': ((x + xr) // 2, cy),
+            'head': (x, max(17, y0 - 56), xr - 90, y0), 'height': y1 - y0}
+
+
+def function_rows(img):
+    """Rows of the search popup's 功能 section: a solid green disc icon at the left (文件传输助手 has one; web
+    suggestions and chat-history rows do not). Returns a list of {'box', 'name', 'head', 'click', 'height'}."""
+    if img.w < 300 or img.h < 200:
+        return []
+    rows, run = [], None
+    for y in range(img.h):
+        xs = [x for x in range(60, 150) if _green(img.px(x, y))]
+        # a disc row: green starts near the left edge and spans the icon (its white glyph leaves gaps inside);
+        # matched green text starts further right
+        if len(xs) >= 12 and xs[0] < 110 and xs[-1] - xs[0] >= 30:
+            run = [run[0], y] if run else [y, y]
+        elif run:
+            rows.append(run); run = None
+    out = []
+    for y0, y1 in rows:
+        if not (40 <= y1 - y0 + 1 <= 110):
+            continue
+        cy = (y0 + y1) // 2
+        xs = [x for x in range(40, 200) if _green(img.px(x, y0 + 4))]
+        xl = min(xs) if xs else 0
+        xr = 40
+        for x in range(xl, min(img.w, xl + 140)):             # right edge of the disc on its middle row
+            if _green(img.px(x, cy)):
+                xr = x
+            elif x > xr + 20:
+                break
+        if not (40 <= xr - xl <= 110):
+            continue
+        out.append({'box': (40, y0 - 8, img.w - 60, y1 + 8), 'name': (xr + 12, cy - 30, img.w - 110, cy + 30),
+                    'head': (40, max(0, y0 - 80), img.w - 90, y0 - 12), 'click': ((xr + img.w - 60) // 2, cy),
+                    'height': y1 - y0 + 1})
+    return out
+
+
+# The one chat that WeChat's search only lists under 功能 (its first row is then a web suggestion). It is opened
+# from that section only when it is exactly the target, the heading reads 功能 and the name reads exactly.
+FUNCTION_CHATS = {'文件传输助手'}
+
+
+# Sections of the search popup whose first row opens a chat. Anything else (搜索网络结果 suggestions, 功能,
+# 聊天记录...) is refused: its first row opens a web search or a message list, not the chat.
+CHAT_SECTIONS = {'联系人', '群聊', '最常使用'}
+ROW_MIN = 90        # chat rows carry an avatar and are tall; web-search suggestion rows are about 60 px
+
+
+def first_line(text):
+    return next((l.strip() for l in (text or '').splitlines() if l.strip()), '')
+
+
+# ---------------- OCR ----------------
+def tesseract(img, psm=None):
+    """OCR with tesseract (chi_sim+eng): one line, or a block (psm 6) when the crop is tall. Dark backgrounds are
+    inverted first."""
+    psm = psm or ('6' if img.h > 100 else '7')
+    g = bytearray(img.w * img.h)
+    total = 0
+    for i in range(img.w * img.h):
+        v = max(img.rgb[3 * i], img.rgb[3 * i + 1], img.rgb[3 * i + 2])   # green (matched) text stays bright
+        g[i] = v; total += v
+    if img.w * img.h and total / (img.w * img.h) < 128:
+        g = bytearray(255 - v for v in g)
+    with tempfile.NamedTemporaryFile(suffix='.pgm', delete=False) as f:
+        f.write(b'P5 %d %d 255\n' % (img.w, img.h) + bytes(g))
+        path = f.name
+    try:
+        r = subprocess.run(['tesseract', path, 'stdout', '-l', TESS_LANG, '--psm', str(psm)],
+                           capture_output=True, timeout=30)
+        return r.stdout.decode('utf-8', 'replace').strip()
+    finally:
+        os.remove(path)
+
+
+# ---------------- one job ----------------
+class Sender:
+    def __init__(self, gui, ocr=tesseract, sleep=None, log=print, shots=None):
+        self.g, self.ocr, self.log = gui, ocr, log
+        self.sleep = sleep or (lambda s: gui.pump(s))
+        self.shots = shots or sendq.SHOTS
+
+    def _win(self):
+        w = self.g.main_window()
+        if not w and self.g.hidden_main():
+            # closed to the tray: show it the way a tray click does
+            self.log('sender: WeChat main window hidden, restoring it from the tray')
+            self.g.restore()
+            for _ in range(30):
+                self.sleep(0.2)
+                w = self.g.main_window()
+                if w:
+                    self.sleep(0.8)         # let it paint
+                    break
+        if not w:
+            raise Abort('no_window', '没找到微信主窗口（未登录或窗口被最小化/关闭）')
+        return w
+
+    def _look(self, win):
+        img = self.g.image(win)
+        return img, Layout(img)
+
+    def _read(self, img, box):
+        return self.ocr(img.crop(*box))
+
+    def _click(self, win, xy):
+        if self.g.covered_at(win, *xy):
+            raise Abort('covered', '微信窗口被别的窗口挡住了')
+        self.g.click(win, *xy)
+
+    def _title_ok(self, img, lay, want):
+        got = self._read(img, lay.title_box)
+        return title_name(got) == want, got
+
+    def save_shot(self, img, jid):
+        try:
+            os.makedirs(self.shots, exist_ok=True)
+            p = f'{self.shots}/{jid}.png'
+            with open(p, 'wb') as f:
+                f.write(img.png())
+            return p
+        except Exception as e:
+            self.log('sender: screenshot not saved', e)
+            return None
+
+    def _clear_search(self):
+        """Empty the search box. Only called while the search popup is up, i.e. the focus is in the search box."""
+        self.g.key('ctrl', 'a'); self.sleep(0.4); self.g.key('backspace'); self.sleep(0.3)
+
+    def _wait_popup(self, win, secs=3.0):
+        end = time.time() + secs
+        while True:
+            p = self.g.popup(win)
+            if p or time.time() > end:
+                return p
+            self.sleep(0.1)
+
+    def _function_row(self, pimg, want):
+        """文件传输助手 under the 功能 heading: the first green-disc row whose heading reads 功能 and whose name reads
+        exactly the target. None otherwise."""
+        for r in function_rows(pimg):
+            if norm_name(self.ocr(pimg.crop(*r['head']))) == '功能' and \
+                    norm_name(first_line(self.ocr(pimg.crop(*r['name'])))) == want:
+                return r
+            return None                 # only the first such row is considered
+        return None
+
+    def open_chat(self, win, name):
+        """Open the chat named `name` through WeChat's search and check its title. Never presses Enter or Esc here:
+        the matching result row is clicked after its text was read, and the title is read after it opened."""
+        want = norm_name(name)
+        if not want:
+            raise Abort('bad_name', '会话名为空或只有表情符号，无法核对标题')
+        self.g.activate(win)
+        self.sleep(0.4)
+        img, lay = self._look(win)
+        if self.g.popup(win):
+            # a leftover search popup (it takes the keyboard): a click on the empty title strip closes it
+            self.g.click(win, lay.W // 2, max(4, lay.header_top // 2))
+            self.sleep(0.5)
+            if self.g.popup(win):
+                raise Abort('covered', '微信有别的弹出窗口开着，没有操作')
+            img, lay = self._look(win)
+        if lay.chat_open and self._title_ok(img, lay, want)[0]:
+            return img, lay
+        # the input box of the chat shown now must be empty: someone may be typing there, and a stray paste must be
+        # removable without loss
+        if lay.chat_open and has_ink(img, lay.input_box, lay.chat_bg):
+            raise Abort('user_typing', '当前打开的聊天输入框里有内容（可能有人正在打字），没有操作')
+        stray_safe = lay.chat_open
+        self._click(win, lay.search_click)
+        self.sleep(0.4)
+        self.g.set_clipboard(name)
+        self.g.key('ctrl', 'a')                 # replace anything left in the search box
+        self.sleep(0.3)
+        self.g.key('ctrl', 'v')
+        pop = self._wait_popup(win)
+        if not pop:
+            # the name did not land in the search box. If it landed in the (empty) input box, it is only our text.
+            img, lay = self._look(win)
+            if stray_safe and lay.chat_open and has_ink(img, lay.input_box, lay.chat_bg):
+                self.g.key('ctrl', 'a'); self.sleep(0.4); self.g.key('backspace'); self.sleep(0.3)
+            raise Abort('search_failed', '粘贴会话名后没有出现搜索结果，已停止')
+        pimg = row = None
+        for _ in range(5):                      # the popup is rebuilt while results load: take a settled one
+            self.sleep(0.6)
+            pop = self.g.popup(win)
+            if not pop:
+                continue
+            try:
+                pimg = self.g.image(pop)
+            except XError:
+                continue
+            row = popup_row(pimg)
+            if row:
+                break
+        if not row:
+            self._clear_search()
+            raise Abort('search_failed', '搜索结果里没找到高亮的第一项，已停止')
+        head = norm_name(self.ocr(pimg.crop(*row['head'])))
+        if row['height'] < ROW_MIN or head not in CHAT_SECTIONS:
+            frow = self._function_row(pimg, want) if want in {norm_name(x) for x in FUNCTION_CHATS} else None
+            if not frow:
+                self._clear_search()
+                raise Abort('search_mismatch', f'搜索结果第一项不是联系人或群聊（分组「{head}」），没有打开')
+            row = frow
+        else:
+            reads = [first_line(self.ocr(pimg.crop(*b))) for b in row['lines']]
+            got = next((r for r in reads if norm_name(r) == want), reads[0])
+            if norm_name(got) != want:
+                self._clear_search()
+                raise Abort('search_mismatch', f'搜索结果第一项是「{got}」，不是「{name}」，没有打开')
+        # click exactly the row that was read: same popup, same pixels, nothing on top of it
+        try:
+            same = self.g.popup(win) == pop and self.g.image(pop).crop(*row['box']).rgb == pimg.crop(*row['box']).rgb
+        except XError:
+            same = False
+        if not same:
+            self._clear_search()
+            raise Abort('search_changed', '搜索结果在核对后变了，没有打开')
+        if self.g.covered_at(pop, *row['click']):
+            raise Abort('covered', '搜索结果被别的窗口挡住了')
+        self.g.click(pop, *row['click'])
+        self.sleep(1.2)
+        img, lay = self._look(win)
+        ok, got = self._title_ok(img, lay, want)
+        if not ok:
+            raise Abort('title_mismatch', f'打开的聊天标题是「{got}」，不是「{name}」，没有发送')
+        return img, lay
+
+    def run(self, job, before_send=None, dry=False):
+        """Returns ('submitted', ts_before, note, shot) or ('checked', ...) for a dry run. Raises Abort."""
+        name, text = job['chat_name'] or '', job['text']
+        want = norm_name(name)
+        win = self._win()
+        img, lay = self.open_chat(win, name)
+        if has_ink(img, lay.input_box, lay.chat_bg):
+            raise Abort('input_busy', f'「{name}」的输入框里已经有内容（可能是你正在打的字），没有动它')
+        if dry:
+            return ('checked', None, f'已打开「{name}」并核对标题，输入框为空（演练，没有输入和发送）', None)
+        self._click(win, lay.input_click)
+        self.sleep(0.3)
+        self.g.set_clipboard(text)
+        self.g.key('ctrl', 'v')
+        self.sleep(0.8)
+        img, lay = self._look(win)
+        if not has_ink(img, lay.input_box, lay.chat_bg):
+            raise Abort('paste_failed', '文字没有粘贴进输入框，没有发送')
+        ok, got = self._title_ok(img, lay, want)
+        if not ok:
+            raise Abort('title_changed', f'粘贴后标题变成了「{got}」，没有发送（文字可能留在输入框里）')
+        # the last step is a click on WeChat's own 发送 button (never Enter): it must be there, green, read 发送,
+        # uncovered, in the same main window with no popup over it
+        btn = send_button(img, lay)
+        if not btn:
+            raise Abort('no_send_button', '没找到绿色的「发送」按钮，没有发送（文字留在输入框里）')
+        (bx0, by0, bx1, by1), centre = btn
+        label = norm_name(self.ocr(whiten(img.crop(bx0 + 2, by0 + 2, bx1 - 2, by1 - 2))))
+        if label not in ('发送', '发送s'):          # some builds show the shortcut: 发送(S)
+            raise Abort('no_send_button', f'按钮上的字是「{label}」而不是「发送」，没有发送（文字留在输入框里）')
+        if self.g.main_window() != win or self.g.covered_at(win, *centre) or self.g.popup(win):
+            raise Abort('covered', '点「发送」前微信窗口变了、被挡住或有弹出窗口，没有发送（文字留在输入框里）')
+        ts = int(time.time())
+        if before_send:
+            before_send(ts)
+        self.g.click(win, *centre)
+        self.sleep(1.2)
+        note = None
+        try:
+            img = self.g.image(win)
+            shot = self.save_shot(img, job['id'])
+            if has_ink(img, lay.input_box, lay.chat_bg):
+                note = '点「发送」后输入框没有清空，可能没有发出（文字仍在输入框里）'
+        except Exception as e:
+            shot = None
+            note = f'点「发送」后截图失败：{e}'
+        self.g.clear_clipboard()
+        return ('submitted', ts, note, shot)
+
+
+# ---------------- the loop in the capture service ----------------
+def loop(log, connect, paused=lambda: False, stop=lambda: False):
+    """Process the queue forever, one job at a time. connect() -> an X object (wxgui.X)."""
+    j = sendq.busy_job()
+    if j and j['phase'] in ('gui', 'enter'):
+        # we died in the middle of a job: before the 发送 click it is safe to call it failed, at the click it is uncertain
+        if j['phase'] == 'gui':
+            sendq.fail(j['id'], 'restarted', '发送进程中途重启，点「发送」前就停了，没有发送')
+        else:
+            sendq.mark_uncertain(j['id'], '发送进程在点「发送」时重启，不确定是否发出；不会重发')
+    while not stop():
+        try:
+            _one(log, connect, paused)
+        except Exception as e:               # never let the sender thread die (a locked database, a full disk...)
+            log('sender: loop error', repr(e))
+            time.sleep(5)
+
+
+def _one(log, connect, paused):
+    """One round: heartbeat, then at most one job."""
+    try:
+        with open(sendq.ALIVE, 'w') as f:
+            f.write(str(time.time()))
+    except OSError:
+        pass
+    if paused():                      # gdb holds WeChat while a new passphrase is captured
+        time.sleep(2); return
+    job = sendq.claim()
+    if not job:
+        time.sleep(1); return
+    log('sender: job', job['id'], 'to', job['chat'])
+    g = None
+    phase = {}
+    try:
+        g = connect()
+        s = Sender(g, log=log)
+
+        def before_send(ts):
+            phase['enter'] = ts
+            c = sendq.conn()
+            c.execute("update send_queue set phase='enter', ts_before=? where id=?", (ts, job['id'])); c.commit(); c.close()
+        _, ts, note, shot = s.run(job, before_send)
+        sendq.submitted(job['id'], ts, note, shot)
+        log('sender: job', job['id'], 'send clicked; verifying')
+    except Abort as e:
+        log('sender: job', job['id'], 'stopped:', e.code, e.note)
+        sendq.fail(job['id'], e.code, e.note)
+    except Exception as e:
+        if phase.get('enter'):
+            sendq.mark_uncertain(job['id'], f'点「发送」前后出错：{e}；不确定是否发出，不会重发')
+        else:
+            sendq.fail(job['id'], 'error', f'出错，点「发送」前就停了，没有发送：{e}')
+        log('sender: job', job['id'], 'error', repr(e))
+    finally:
+        if g:
+            g.close()
+    # wait for the verdict (or the verify window) before the next job, then cool down
+    end = time.time() + sendq.VERIFY_SECS + 5
+    while time.time() < end:
+        r = sendq.get(job['id'])
+        if not r or r['status'] != 'sending':
+            break
+        time.sleep(0.5)
+    time.sleep(sendq.COOLDOWN)
+
+
+def main():
+    """Command line, inside the capture container only: python3 wxsend.py --dry-run <chat name>
+    opens the chat and checks the title and the input box; never types or sends anything."""
+    import wxgui
+    if len(sys.argv) >= 3 and sys.argv[1] == '--dry-run':
+        g = wxgui.X()
+        try:
+            s = Sender(g)
+            print(s.run({'id': 0, 'chat_name': sys.argv[2], 'text': ''}, dry=True))
+        except Abort as e:
+            print('ABORT', e.code, e.note)
+        finally:
+            g.close()
+
+
+if __name__ == '__main__':
+    main()

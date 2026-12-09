@@ -3,16 +3,16 @@ small JSON API for agents plus a minimal phone-sized page. Runs on Windows, macO
 
 Modules: ctx (state, store), wechat (reading WeChat), api (agent API), pages (web pages), app (HTTP + main)."""
 import html, json, os, re, sys, threading, traceback
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, quote
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'vendor'))
 import base64
-import runenv, ctx, wxdb, media, apikeys, keys as keymod, tg, tgbot, proxyctl
-from api import BOTFATHER, api, api_send, draft_create, draft_dismiss, draft_get, draft_list, help_text, tg_reply, wait_new
+import runenv, ctx, wxdb, media, apikeys, keys as keymod, tg, tgbot, proxyctl, sendq
+from api import BOTFATHER, api, api_send, wx_enqueue, wx_verify_loop, draft_create, draft_dismiss, draft_edit, draft_get, draft_version, draft_list, help_text, tg_reply, wait_new
 from ctx import STATE, VAR, WECHAT, db, init_store, log
-from pages import base_url, chat, do_refresh, home, keys_page, older_page, page, ping_version, settings_page, sync_part, tg_home, tgsearch_page
+from pages import base_url, can_compose, chat, do_refresh, nonce_fresh, nonce_release, sendq_html, home, keys_page, older_page, page, ping_version, settings_page, sync_part, tg_home, tgsearch_page
 from wechat import VOICES, account_dir, ingest_loop
 
 
@@ -159,8 +159,13 @@ def make_handler(K):
                         return self.send('{"error":"unauthorized"}', 401, 'application/json')
                     if mm and mm.group(1):
                         return self.send_media(int(mm.group(2)), thumb)
+                    ms = re.match(r'^/api/send_status(?:/(\d+))?$', u.path)
                     if u.path == '/api/drafts':
                         res = draft_list(q.get('chat', [None])[0])
+                    elif ms:
+                        res = sendq.get(int(ms.group(1))) if ms.group(1) else sendq.recent(q.get('chat', [None])[0], 20)
+                        if res is None:
+                            return self.send('{"error":"not_found","message":"没有这个发送任务"}', 404, 'application/json; charset=utf-8')
                     elif u.path == '/api/status':
                         res = {'key': K.state, 'capture': K.capture_note, 'image_key': ctx.IK.state, 'capturer': K.capturer_alive(),
                                'telegram': {k: v for k, v in ctx.TGS.status().items() if k in ('configured', 'state', 'me', 'listen')},
@@ -189,6 +194,15 @@ def make_handler(K):
                         res = e.as_json()
                     self.send(json.dumps(res, ensure_ascii=False), ctype='application/json; charset=utf-8')
                 elif u.path == '/settings': self.send(settings_page(K))
+                elif u.path == '/wx/sendq': self.send(sendq_html(q.get('c', [''])[0] or None))
+                elif re.match(r'^/wx/shot/\d+$', u.path):
+                    p = f'{sendq.SHOTS}/{int(u.path.rsplit("/", 1)[1])}.png'
+                    if not os.path.exists(p):
+                        return self.send('no screenshot', 404, 'text/plain')
+                    with open(p, 'rb') as fh:
+                        data = fh.read()
+                    self.send_response(200); self.send_header('Content-Type', 'image/png')
+                    self.send_header('Content-Length', str(len(data))); self.sec_headers(); self.end_headers(); self.wfile.write(data)
                 elif u.path in ('/keys', '/token'):
                     self.send(keys_page(base_url(self), q.get('new', [''])[0]))
                 elif u.path == '/healthz': self.send('ok', ctype='text/plain')
@@ -197,6 +211,8 @@ def make_handler(K):
                 pass
             except tg.TGError as e:
                 tg_reply(self, e)
+            except sendq.QueueError as e:
+                self.send(json.dumps(e.as_json(), ensure_ascii=False), e.status, 'application/json; charset=utf-8')
             except Exception as e:
                 log('http', traceback.format_exc()); self.send(f'error: {html.escape(str(e))}', 500)
         def redirect(self, to):
@@ -270,9 +286,9 @@ def make_handler(K):
                     return self.send(json.dumps(res, ensure_ascii=False), ctype='application/json; charset=utf-8')
                 # Key management is web-only (on Lazycat behind its login; on desktop only reachable
                 # because we bind to 127.0.0.1); /api/ is the public path and stays read-only.
-                if u.path not in ('/keys/create', '/keys/revoke', '/keys/reset', '/drafts/dismiss', '/capture/start', '/capture/cancel',
+                if u.path not in ('/keys/create', '/keys/revoke', '/keys/reset', '/drafts/dismiss', '/drafts/edit', '/capture/start', '/capture/cancel',
                                   '/tg/config', '/tg/login', '/tg/password', '/tg/logout', '/tg/send', '/refresh',
-                                  '/bots/config', '/bots/setup', '/proxy/config', '/tg/allow'):
+                                  '/bots/config', '/bots/setup', '/proxy/config', '/tg/allow', '/wx/send', '/wx/allow', '/chat/send'):
                     return self.send('not found', 404, 'text/plain')
                 # CSRF guard. Some webviews send neither header; the Lazycat login cookie is what really gates this.
                 origin = self.headers.get('Origin') or self.headers.get('Referer') or ''
@@ -323,6 +339,67 @@ def make_handler(K):
                         cur = [x for x in cur if x != rm]; log('allowlist: removed', rm)
                     ctx.TGS.set_allowed(cur)
                     return self.redirect('/settings#allow')
+                if u.path == '/wx/allow':
+                    cur = sendq.allowed()
+                    add, rm = f.get('add', [''])[0].strip(), f.get('del', [''])[0].strip()
+                    if add and not tg.is_tg(add):
+                        cur.append(add); log('wechat allowlist: added', add)
+                    if rm:
+                        cur = [x for x in cur if x != rm]; log('wechat allowlist: removed', rm)
+                    sendq.set_allowed(cur)
+                    return self.redirect('/settings#wxallow')
+                if u.path == '/chat/send':
+                    # typed by the user in the chat page's compose box: the user is the sender, so no approval step
+                    cid, text = f.get('c', [''])[0], f.get('text', [''])[0]
+                    here = '/chat?c=' + quote(cid)
+                    def fail(msg, code):
+                        return self.send(page('没有发送', f'<p class="err">{html.escape(msg)}</p><p><a class="file" href="{html.escape(here, quote=True)}">← 回到会话</a></p>'), code)
+                    if not can_compose(cid):
+                        return fail('这个会话不能从网页发送', 403)
+                    if not text.strip():
+                        return fail('内容是空的', 400)
+                    n = f.get('n', [''])[0]
+                    if not nonce_fresh(n):
+                        log('chat: compose form posted again, ignored', cid)
+                        return self.redirect(here)
+                    if tg.is_tg(cid):
+                        try:
+                            ctx.TGS.send_typed(cid, text)
+                        except tg.TGError as e:
+                            nonce_release(n)
+                            return fail(e.msg, 400)
+                        return self.redirect(here)
+                    try:
+                        job = wx_enqueue(cid, text, 'page')
+                    except sendq.QueueError as e:
+                        nonce_release(n)
+                        return fail(e.msg, e.status)
+                    log('wxsend: typed on the page, job', job['job_id'])
+                    return self.redirect(here + '#sendq')
+                if u.path == '/drafts/edit':
+                    did = f.get('id', [''])[0]
+                    d, err = draft_edit(int(did), f.get('body', [''])[0], f.get('v', [''])[0]) if did.isdigit() else (None, '没有这条草稿')
+                    if err:
+                        return self.send(page('没有保存', f'<p class="err">{html.escape(err)}</p><p><a class="file" href="/">← 回到微信</a></p>'), 409)
+                    log('drafts: edited on the page', d['id'])
+                    return self.redirect(self.headers.get('Referer') or '/')
+                if u.path in ('/wx/send', '/tg/send'):
+                    d = draft_get(int(f.get('id', ['0'])[0] or 0))
+                    if d and not d['hidden'] and draft_version(d['body']) != f.get('v', [''])[0]:
+                        # the text changed since the page was shown (edited elsewhere): never send what was not seen
+                        return self.send(page('没有发送', '<p class="err">这条草稿的内容已经变了，没有发送。请刷新页面，看过新内容再确认。</p>'
+                                              '<p><a class="file" href="/">← 回到微信</a></p>'), 409)
+                if u.path == '/wx/send':
+                    d = draft_get(int(f.get('id', ['0'])[0] or 0))
+                    if not d or d['hidden'] or tg.is_tg(d['chat']):
+                        return self.redirect('/')
+                    try:
+                        job = wx_enqueue(d['chat'], d['body'], 'approved', d['id'])
+                    except sendq.QueueError as e:
+                        return self.send(page('没有发送', f'<p class="err">{html.escape(e.msg)}</p><p><a class="file" href="/">← 回到微信</a></p>'), e.status)
+                    draft_dismiss(d['id'])
+                    log('wxsend: draft', d['id'], 'approved on the page as job', job['job_id'])
+                    return self.redirect('/#sendq')
                 if u.path == '/tg/login':
                     ctx.TGS.login_qr(); return self.redirect('/settings')
                 if u.path == '/tg/password':
@@ -362,6 +439,8 @@ def make_handler(K):
                 if ctx.APIKEYS.revoke(kid):
                     log('apikey: revoked', kid)
                 return self.redirect('/keys')
+            except sendq.QueueError as e:
+                self.send(json.dumps(e.as_json(), ensure_ascii=False), e.status, 'application/json; charset=utf-8')
             except tg.TGError as e:
                 if self.path.startswith('/api/'):
                     tg_reply(self, e)
@@ -400,6 +479,7 @@ def main():
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
     threading.Thread(target=ingest_loop, args=(K,), daemon=True).start()
+    threading.Thread(target=wx_verify_loop, daemon=True, name='wxverify').start()
     ctx.BOTS.start()
     bind = runenv.bind_host()
     port = int(os.environ.get('PORT', 3000))

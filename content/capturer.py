@@ -4,6 +4,10 @@ It does nothing until the worker leaves VAR/capture.req (a path to a database th
 cannot open). Then it attaches gdb to WeChat, waits for the next login, verifies the captured
 passphrase against that database, saves pass.bin and removes the request. It has no network
 listener and reads no messages.
+
+It also runs the WeChat sender (wxsend.py): the one worker that types queued, approved messages into the cloud
+WeChat's window, one at a time, and only after checking on screen that the right chat is open. It never reads
+the message databases; the worker confirms each send there.
 """
 import os, re, signal, sys, threading, time
 os.environ['ROLE'] = 'capture'
@@ -44,7 +48,10 @@ def main():
         os._exit(0)
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
-    log('capturer ready, waiting for a request')
+    import wxsend, wxgui
+    threading.Thread(target=wxsend.loop, args=(log, wxgui.X), kwargs={'paused': lambda: os.path.exists(K.REQ)},
+                     daemon=True, name='wxsend').start()
+    log('capturer ready, waiting for a request; WeChat sender started')
     while True:
         K._write(K.ALIVE, str(time.time()))
         if os.path.exists(K.REQ):

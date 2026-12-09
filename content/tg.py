@@ -1113,6 +1113,12 @@ class Service:
             raise TGError('bad_chat', '不是 Telegram 会话')
         return self._send(chat, text, 'approved')
 
+    def send_typed(self, chat, text):
+        """Typed by the user in the compose box of the chat page: the user is the sender, no approval step."""
+        if not is_tg(chat):
+            raise TGError('bad_chat', '不是 Telegram 会话')
+        return self._send(chat, text, 'page')
+
     def _send(self, chat, text, via):
         text = (text or '').strip()
         if not text:

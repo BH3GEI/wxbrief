@@ -1,0 +1,675 @@
+#!/usr/bin/env python3
+"""WeChat sending: the queue (429 / 409 / expiry / one job at a time), the on-screen checks of the sender against a
+fake WeChat window (synthetic pixels, mocked OCR), the database confirmation (sent / uncertain / late), restart
+recovery, and the HTTP side (drafts, allowlist, /api/send_status, approval on the page).
+
+Nothing here touches a real WeChat.   Run from the repo root:  python3 tests/wxsend_test.py
+"""
+import json, os, shutil, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+TMP = tempfile.mkdtemp(prefix='wxbrief-send-')
+os.environ['VAR'] = TMP; os.environ['WORK'] = TMP + '/work'; os.environ['WECHAT_DIR'] = TMP + '/none'
+sys.path.insert(0, os.path.join(HERE, '..', 'content')); sys.path.insert(0, HERE)
+import sendq, wxsend, wxgui  # noqa: E402
+
+ok = True
+def check(name, cond, extra=''):
+    global ok
+    print(('PASS ' if cond else 'FAIL ') + name + (f'  [{extra}]' if not cond and extra else ''))
+    ok = ok and bool(cond)
+
+
+# ---------------- a fake WeChat main window ----------------
+W, H = 1400, 900
+TITLEBAR, SIDEBAR, CHATBG, LISTBG, SEARCHBG = (37, 37, 38), (37, 37, 38), (30, 30, 31), (59, 59, 61), (69, 69, 70)
+LINE, INPUTLINE, INK = (38, 38, 39), (52, 52, 52), (230, 230, 230)
+LIST_R, HEAD_TOP, HEAD_LINE, INPUT_LINE = 345, 40, 98, 740
+SEARCH = (90, 54, 285, 86)
+M_TITLE, M_SEARCH, M_ROW, M_HEAD = (250, 0, 1), (250, 0, 2), (250, 0, 3), (250, 0, 4)
+M_FHEAD, M_FNAME = (250, 0, 5), (250, 0, 6)
+FROW = (462, 528)                        # the 功能 row (green disc icon) in the popup
+M_SEND = (251, 251, 251)                 # label of the 发送 button (survives whiten())
+BTN = (W - 150, H - 54, W - 50, H - 20)  # the 发送 button, green while the input box has text
+POP = 2                                  # window id of the search popup
+PW, PH, ROW = 700, 900, (72, 186)
+
+
+class FakeWeChat:
+    """Draws the layout the sender expects and reacts to clicks, keys and the clipboard like WeChat would."""
+    def __init__(self, current='小王', titles=None, hits=None, labels=None):
+        self.current = current
+        self.titles = titles or {}          # chat -> what OCR reads in the title bar
+        self.hits = hits or {}              # search text -> chat the top hit opens
+        self.labels = labels or {}          # search text -> what the top hit row reads (default: the chat it opens)
+        self.popup_open = False
+        self.popup_flicker = False          # the result list re-renders between two looks
+        self.heading = '联系人'               # section above the top hit
+        self.row = ROW
+        self.hidden = False
+        self.inputs = {}                    # chat -> text in its input box
+        self.search = ''
+        self.focus = 'input'
+        self.clip = None
+        self.sent = []
+        self.window = 1
+        self.covered = False
+        self.search_click_works = True
+        self.send_works = True              # a click on 发送 sends and clears the box
+        self.button_label = '发送'
+        self.button_shown = True
+        self.send_clicks = 0
+        self.func = None                    # chat listed only under 功能 (文件传输助手); first row is then a web suggestion
+        self.func_heading = '功能'
+        self.func_label = None
+        self.func_disc = True
+        self.on_paste = None                # hook: called after a paste
+        self.keys = []
+
+    # wxgui.X interface
+    def main_window(self): return None if self.hidden else self.window
+    def hidden_main(self): return self.hidden
+    def restore(self): self.hidden = False; return True
+    def popup(self, main): return POP if self.popup_open else None
+    def activate(self, win): pass
+    def covered_at(self, win, x, y): return self.covered
+    def pump(self, s): pass
+    def set_clipboard(self, t): self.clip = t
+    def clear_clipboard(self): self.clip = None
+    def close(self): pass
+
+    def top_hit(self):
+        return self.hits.get(self.search, self.search)
+
+    def click(self, win, x, y):
+        if win != POP and y < HEAD_TOP and not getattr(self, 'sticky_popup', False):
+            self.popup_open = False; self.search = ''
+            return
+        if win == POP:
+            if self.popup_open and self.func and FROW[0] - 8 <= y < FROW[1] + 8:
+                self.current = self.func
+                self.search = ''; self.focus = 'input'; self.popup_open = False
+                return
+            if self.popup_open and self.row[0] <= y < self.row[1]:
+                self.current = self.top_hit()
+                self.search = ''; self.focus = 'input'; self.popup_open = False
+            return
+        if BTN[0] <= x < BTN[2] and BTN[1] <= y < BTN[3]:
+            self.send_clicks += 1
+            if self.focus == 'input' and self.inputs.get(self.current) and self.send_works:
+                self.sent.append((self.current, self.inputs[self.current]))
+                self.inputs[self.current] = ''
+            return
+        if SEARCH[0] <= x < SEARCH[2] and SEARCH[1] <= y < SEARCH[3]:
+            if self.search_click_works:
+                self.focus = 'search'
+        elif x > LIST_R and y > INPUT_LINE:
+            self.focus = 'input'
+
+    def key(self, *names):
+        self.keys.append('+'.join(names))
+        if names == ('ctrl', 'v') and self.clip is not None:
+            if self.focus == 'search':
+                self.search = (self.clip if getattr(self, 'selected', False) else self.search + self.clip)
+                self.selected = False
+                self.popup_open = True
+            else:
+                old = '' if getattr(self, 'selected', False) else self.inputs.get(self.current, '')
+                self.inputs[self.current] = old + self.clip
+                self.selected = False
+            if self.on_paste:
+                self.on_paste(self)
+        elif names == ('ctrl', 'a'):
+            self.selected = True
+        elif names == ('backspace',):
+            if self.focus == 'search':
+                self.search = ''; self.popup_open = False
+            elif getattr(self, 'selected', False):
+                self.inputs[self.current] = ''
+        elif names == ('return',):
+            raise AssertionError('Enter pressed (the sender must never press Enter)')
+
+    def popup_image(self):
+        px = bytearray(bytes((0, 0, 0)) * (PW * PH))
+        def rect(x0, y0, x1, y1, c):
+            row = bytes(c) * (x1 - x0)
+            for y in range(y0, y1):
+                px[(y * PW + x0) * 3:(y * PW + x1) * 3] = row
+        rect(40, 15, 690, PH - 20, CHATBG)
+        rect(200, 30, 204, 34, M_HEAD)                          # section heading
+        rect(40, self.row[0], 685, self.row[1], (41, 41, 42))   # highlighted first hit
+        rect(160, 100, 164, 104, M_ROW)
+        rect(170, 100, 300, 130, INK)
+        if self.func:
+            rect(200, 410, 204, 414, M_FHEAD)
+            if self.func_disc:
+                rect(72, FROW[0], 140, FROW[1], (7, 193, 96))
+                rect(95, FROW[0] + 20, 115, FROW[1] - 20, (240, 240, 240))       # the icon's white glyph
+            rect(200, 492, 204, 496, M_FNAME)
+        if self.popup_flicker:
+            self.popup_flicker = False
+            rect(170, 140, 200, 150, (90, 90, 90))
+        return wxgui.Image(PW, PH, bytes(px))
+
+    def image(self, win):
+        if win == POP:
+            return self.popup_image()
+        px = bytearray(bytes(CHATBG) * (W * H))
+        def rect(x0, y0, x1, y1, c):
+            row = bytes(c) * (x1 - x0)
+            for y in range(y0, y1):
+                px[(y * W + x0) * 3:(y * W + x1) * 3] = row
+        rect(0, 0, W, HEAD_TOP, TITLEBAR)
+        rect(0, 0, 75, H, SIDEBAR)
+        rect(75, HEAD_TOP, LIST_R, H, LISTBG)
+        rect(*SEARCH, SEARCHBG)
+        if self.current is not None:                              # no chat open: empty right panel
+            rect(LIST_R, HEAD_LINE, W, HEAD_LINE + 2, LINE)
+            rect(LIST_R + 20, INPUT_LINE, W - 20, INPUT_LINE + 2, INPUTLINE)
+            rect(LIST_R + 30, 60, LIST_R + 34, 64, M_TITLE)      # title text + marker
+            rect(LIST_R + 40, 60, LIST_R + 200, 80, INK)
+        rect(150, 66, 154, 70, M_SEARCH)                          # search box marker
+        if self.search:
+            rect(160, 62, 230, 80, INK)
+        if self.inputs.get(self.current):
+            rect(LIST_R + 40, INPUT_LINE + 30, LIST_R + 300, INPUT_LINE + 60, INK)
+        rect(LIST_R + 34, INPUT_LINE + 25, LIST_R + 37, INPUT_LINE + 65, (7, 193, 96))   # the green caret
+        if self.current is not None and self.focus == 'input':     # focused box: bottom edge, toolbar icons, 发送
+            rect(LIST_R + 20, H - 12, W - 20, H - 10, INPUTLINE)
+            rect(LIST_R + 30, H - 48, LIST_R + 60, H - 34, INK)
+            if self.button_shown:
+                rect(*BTN, (25, 172, 113) if self.inputs.get(self.current) else (41, 41, 42))
+                cx, cy = (BTN[0] + BTN[2]) // 2, (BTN[1] + BTN[3]) // 2
+                rect(cx - 2, cy - 2, cx + 2, cy + 2, M_SEND)
+        return wxgui.Image(W, H, bytes(px))
+
+    # OCR: find which region was cropped by its marker colour
+    def ocr(self, img):
+        for i in range(0, len(img.rgb), 3):
+            p = tuple(img.rgb[i:i + 3])
+            if p == M_TITLE:
+                return self.titles.get(self.current, self.current)
+            if p == M_HEAD:
+                return self.heading
+            if p == M_ROW:
+                hit = self.top_hit()
+                return self.labels.get(self.search, self.titles.get(hit, hit)) + '\n微信号: x'
+            if p == M_SEARCH:
+                return self.search or '搜索'
+            if p == M_FHEAD:
+                return self.func_heading
+            if p == M_FNAME:
+                return self.func_label or self.func
+            if p == M_SEND:
+                return self.button_label
+        return ''
+
+
+def sender(f):
+    return wxsend.Sender(f, ocr=f.ocr, sleep=lambda s: None, log=lambda *a: None, shots=TMP + '/shots')
+
+
+def run(f, name, text='你好，测试', dry=False):
+    try:
+        return sender(f).run({'id': 1, 'chat_name': name, 'text': text}, dry=dry)
+    except wxsend.Abort as e:
+        return ('abort', e.code, e.note)
+
+
+try:
+    # ---- names
+    check('norm: spaces from OCR ignored', wxsend.norm_name('程 思 哲') == wxsend.norm_name('程思哲'))
+    check('title: group member count dropped', wxsend.title_name('GAAC Upstream Labs 战 队 讨 论 (13)') == wxsend.norm_name('GAAC Upstream Labs 战队讨论'))
+    check('title: full-width parens too', wxsend.title_name('项目群（8）') == wxsend.norm_name('项目群'))
+    check('title: different names differ', wxsend.title_name('程思哲2') != wxsend.norm_name('程思哲'))
+
+    # ---- layout on the fake window
+    lay = wxsend.Layout(FakeWeChat().image(1))
+    check('layout found', (lay.list_right, lay.header_top, lay.header_bottom, lay.sidebar_right) == (LIST_R, HEAD_TOP, HEAD_LINE, 75),
+          vars(lay))
+    check('layout: search box', lay.search[1:4:2] == (SEARCH[1], SEARCH[3]), lay.search)
+    check('layout: input top', lay.input_top == INPUT_LINE + 4, lay.input_top)
+    f = FakeWeChat(); img = f.image(1)
+    check('empty input (caret only) has no ink', not wxsend.has_ink(img, lay.input_box, lay.chat_bg))
+    f.inputs['小王'] = 'x'
+    check('typed input has ink', wxsend.has_ink(f.image(1), lay.input_box, lay.chat_bg))
+    blank = wxgui.Image(W, H, bytes(CHATBG) * (W * H))
+    try:
+        wxsend.Layout(blank); check('blank window refused', False)
+    except wxsend.Abort as e:
+        check('blank window refused', e.code == 'layout')
+    png = img.crop(0, 0, 40, 30).png()
+    check('png writer', png[:8] == b'\x89PNG\r\n\x1a\n' and b'IEND' in png)
+
+    # ---- the sender, step by step
+    f = FakeWeChat(current='小王')
+    r = run(f, '程思哲')
+    check('success: submitted', r[0] == 'submitted' and isinstance(r[1], int), r)
+    check('success: sent once to the right chat', f.sent == [('程思哲', '你好，测试')], f.sent)
+    check('success: clipboard released', f.clip is None)
+    check('success: screenshot kept', r[3] and os.path.exists(r[3]))
+
+    f = FakeWeChat(current=None)
+    lay0 = wxsend.Layout(f.image(1))
+    check('no chat open: layout still finds the search box', not lay0.chat_open and lay0.search[1] == SEARCH[1])
+    f.search_click_works = False
+    r = run(f, '程思哲')
+    check('no chat open + search focus failed: aborted, nothing sent', r[:2] == ('abort', 'search_failed') and f.sent == [], r)
+    f = FakeWeChat(current=None)
+    r = run(f, '程思哲')
+    check('no chat open: opens via search and sends', r[0] == 'submitted' and f.sent == [('程思哲', '你好，测试')], (r, f.sent))
+    f = FakeWeChat(current=None, hits={'程思哲': None}, labels={'程思哲': '程思哲'})
+    r = run(f, '程思哲')
+    check('search opened nothing: aborted (no_chat)', r[:2] == ('abort', 'no_chat') and f.sent == [], r)
+    check('no Enter or Esc was pressed while opening chats', all(k not in ('escape',) for k in f.keys))
+
+    f = FakeWeChat(current='程思哲')
+    r = run(f, '程思哲')
+    check('chat already open: no search, no Enter, 发送 clicked exactly once', r[0] == 'submitted' and 'return' not in f.keys and f.send_clicks == 1, f.keys)
+    f = FakeWeChat(current='小王'); run(f, '程思哲')
+    check('via search: no Enter, 发送 clicked exactly once', 'return' not in f.keys and f.send_clicks == 1 and f.sent == [('程思哲', '你好，测试')], f.keys)
+
+    f = FakeWeChat(current='小王', hits={'程思哲': '程思哲2'})
+    r = run(f, '程思哲')
+    check('top search hit is someone else: aborted before opening', r[:2] == ('abort', 'search_mismatch') and f.current == '小王', r)
+    check('top search hit mismatch: search box emptied, nothing sent', f.search == '' and not f.popup_open and f.sent == [])
+
+    f = FakeWeChat(current='小王', hits={'程思哲': '程思哲2'}, labels={'程思哲': '程思哲'})
+    r = run(f, '程思哲')
+    check('title mismatch after opening: aborted', r[:2] == ('abort', 'title_mismatch'), r)
+    check('title mismatch: nothing sent, no text typed', f.sent == [] and not f.inputs.get('程思哲2'), (f.sent, f.inputs))
+
+    f = FakeWeChat(current='小王'); f.heading = '搜索网络结果'
+    r = run(f, '程思哲')
+    check('top hit is a web-search suggestion: refused, nothing opened', r[:2] == ('abort', 'search_mismatch') and f.current == '小王' and f.search == '', r)
+    f = FakeWeChat(current='小王'); f.row = (72, 134)
+    r = run(f, '程思哲')
+    check('top hit is a short (no avatar) row: refused', r[:2] == ('abort', 'search_mismatch') and f.current == '小王', r)
+    f = FakeWeChat(current='小王', titles={'g@chatroom': '项目群 (5)'}, hits={'项目群': 'g@chatroom'}, labels={'项目群': '项目群'}); f.heading = '群聊'
+    r = run(f, '项目群')
+    check('top hit under 群聊: accepted', r[0] == 'submitted' and f.sent == [('g@chatroom', '你好，测试')], r)
+
+    f = FakeWeChat(current='小王'); f.popup_flicker = True
+    r = run(f, '程思哲')
+    check('result list changed between read and click: aborted', r[:2] == ('abort', 'search_changed') and f.current == '小王', r)
+
+    f = FakeWeChat(current='小王'); f.hidden = True
+    r = run(f, '程思哲')
+    check('main window hidden in the tray: restored, then sent', r[0] == 'submitted' and f.sent == [('程思哲', '你好，测试')], r)
+
+    f = FakeWeChat(current='程思哲'); f.popup_open = True
+    check('chat already open but a leftover popup: closed first, then sent', run(f, '程思哲')[0] == 'submitted' and not f.popup_open and f.sent == [('程思哲', '你好，测试')])
+    f = FakeWeChat(current='程思哲')
+    def pop_up(fw):
+        fw.popup_open = True; fw.sticky_popup = True
+    f.on_paste = pop_up
+    r = run(f, '程思哲')
+    check('a popup appears before Enter: aborted, nothing sent', r[:2] == ('abort', 'covered') and f.sent == [], r)
+    f = FakeWeChat(current='小王'); f.popup_open = True
+    check('a leftover popup is closed first, then sent', run(f, '程思哲')[0] == 'submitted' and f.sent == [('程思哲', '你好，测试')])
+    f = FakeWeChat(current='小王'); f.popup_open = True; f.sticky_popup = True
+    check('a popup that will not close: aborted before typing', run(f, '程思哲')[:2] == ('abort', 'covered') and f.sent == [])
+
+    f = FakeWeChat(current='小王'); f.inputs['小王'] = '用户正在打的字'
+    r = run(f, '程思哲')
+    check('someone typing in the open chat: aborted before any click', r[:2] == ('abort', 'user_typing') and f.inputs['小王'] == '用户正在打的字' and f.keys == [], r)
+    f = FakeWeChat(current='小王'); f.search = '上次留下的'
+    r = run(f, '程思哲')
+    check('leftover search text is replaced, then sent', r[0] == 'submitted' and f.sent == [('程思哲', '你好，测试')], (r, f.search))
+
+    f = FakeWeChat(current='小王'); f.search_click_works = False
+    r = run(f, '程思哲')
+    check('search focus failed: aborted', r[:2] == ('abort', 'search_failed'), r)
+    check('search focus failed: stray name removed from the input box, nothing sent',
+          f.sent == [] and not f.inputs.get('小王'), (f.sent, f.inputs))
+
+    f = FakeWeChat(current='小王'); f.inputs['程思哲'] = '我正在打的字'
+    r = run(f, '程思哲')
+    check('input busy: aborted', r[:2] == ('abort', 'input_busy'), r)
+    check('input busy: user text untouched, nothing sent', f.inputs['程思哲'] == '我正在打的字' and f.sent == [])
+
+    f = FakeWeChat(current='小王', titles={'GAAC群@chatroom': 'GAAC Upstream Labs 战 队 讨 论 (13)'},
+                   hits={'GAAC Upstream Labs 战队讨论': 'GAAC群@chatroom'}, labels={'GAAC Upstream Labs 战队讨论': 'GAAC Upstream Labs 战队讨论'})
+    r = run(f, 'GAAC Upstream Labs 战队讨论', '群消息')
+    check('group: title with member count and OCR spaces accepted', r[0] == 'submitted' and f.sent == [('GAAC群@chatroom', '群消息')], (r, f.sent))
+
+    f = FakeWeChat(current='小王')
+    pastes = []
+    def after_paste(fw):
+        pastes.append(1)
+        if len(pastes) == 2:            # the second paste is the message text: the title reads differently right then
+            fw.titles['程思哲'] = '别人'
+    f.on_paste = after_paste
+    r = run(f, '程思哲')
+    check('title changed before Enter: aborted, nothing sent', r[:2] == ('abort', 'title_changed') and f.sent == [], (r, f.sent))
+
+    f = FakeWeChat(); f.window = None
+    check('no window: aborted', run(f, '程思哲')[:2] == ('abort', 'no_window'))
+
+    f = FakeWeChat(); f.covered = True
+    check('covered window: aborted before any click', run(f, '程思哲')[:2] == ('abort', 'covered') and f.sent == [])
+
+    f = FakeWeChat(current='小王')
+    r = run(f, '程思哲', dry=True)
+    check('dry run: checked, chat opened, nothing typed or sent',
+          r[0] == 'checked' and f.current == '程思哲' and f.sent == [] and not f.inputs.get('程思哲'), (r, f.inputs))
+
+    f = FakeWeChat(current='程思哲'); f.send_works = False
+    r = run(f, '程思哲')
+    check('发送 click did not clear the input: submitted with a note (worker decides)', r[0] == 'submitted' and r[2] and '没有清空' in r[2], r)
+
+    # ---- 文件传输助手: listed only under 功能, the first row being a 搜索网络结果 suggestion
+    def ftu(**kw):
+        f = FakeWeChat(current='小王')
+        f.func = '文件传输助手'; f.heading = '搜索网络结果'; f.row = (72, 134)
+        f.labels = {'文件传输助手': '文件传输助手'}; f.hits = {'文件传输助手': None}
+        for k, v in kw.items():
+            setattr(f, k, v)
+        return f
+    f = ftu()
+    r = run(f, '文件传输助手')
+    check('文件传输助手 via its 功能 row: opened, sent, no Enter', r[0] == 'submitted' and f.sent == [('文件传输助手', '你好，测试')]
+          and 'return' not in f.keys, (r, f.sent))
+    f = ftu(func_heading='聊天记录')
+    r = run(f, '文件传输助手')
+    check('green-disc row not under 功能: refused, nothing opened', r[:2] == ('abort', 'search_mismatch') and f.current == '小王' and f.sent == [], r)
+    f = ftu(func_label='文件传输助手Pro')
+    r = run(f, '文件传输助手')
+    check('功能 row with another name: refused', r[:2] == ('abort', 'search_mismatch') and f.current == '小王', r)
+    f = ftu(func_disc=False)
+    r = run(f, '文件传输助手')
+    check('no green-disc row: refused (the web suggestion is never clicked)', r[:2] == ('abort', 'search_mismatch') and f.current == '小王', r)
+    f = ftu(); f.func = '程思哲'; f.labels = {'程思哲': '程思哲'}; f.hits = {'程思哲': None}
+    r = run(f, '程思哲')
+    check('the 功能 path is only for 文件传输助手: other names refused', r[:2] == ('abort', 'search_mismatch') and f.current == '小王', r)
+
+    # ---- the 发送 button: the only way a message goes out
+    check('Return is not even a known key in wxgui', 'return' not in wxgui.KS and 'escape' not in wxgui.KS)
+    f = FakeWeChat(current='程思哲')
+    img = f.image(1); lay = wxsend.Layout(img)
+    check('empty input: the grey button is not taken for 发送', wxsend.send_button(img, lay) is None)
+    f.inputs['程思哲'] = 'x'; f.focus = 'input'
+    img = f.image(1); b = wxsend.send_button(img, lay)
+    check('with text: the green button is found, centred', b and abs(b[1][0] - (BTN[0] + BTN[2]) // 2) <= 2 and abs(b[1][1] - (BTN[1] + BTN[3]) // 2) <= 2, b)
+    check('the caret (green, in the text area) is not taken for the button', b and b[0][1] >= lay.input_box[3])
+    f = FakeWeChat(current='程思哲'); f.button_shown = False
+    r = run(f, '程思哲')
+    check('no 发送 button: aborted, nothing sent, no click', r[:2] == ('abort', 'no_send_button') and f.sent == [] and f.send_clicks == 0, r)
+    f = FakeWeChat(current='程思哲'); f.button_label = '发送(S)'
+    r = run(f, '程思哲')
+    check('button reading 发送(S) (shortcut shown) is accepted', r[0] == 'submitted' and f.send_clicks == 1, r)
+    f = FakeWeChat(current='程思哲'); f.button_label = '发送文件'
+    r = run(f, '程思哲')
+    check('button reading 发送文件 is not 发送: aborted', r[:2] == ('abort', 'no_send_button') and f.send_clicks == 0, r)
+    f = FakeWeChat(current='程思哲'); f.button_label = '表情'
+    r = run(f, '程思哲')
+    check('green button that does not read 发送: aborted, not clicked', r[:2] == ('abort', 'no_send_button') and f.send_clicks == 0 and '表情' in r[2], r)
+    f = FakeWeChat(current='程思哲')
+    def cover_late(fw): fw.covered = True
+    f.on_paste = cover_late
+    r = run(f, '程思哲')
+    check('button covered after the paste: aborted, not clicked', r[:2] == ('abort', 'covered') and f.send_clicks == 0 and f.sent == [], r)
+    f = FakeWeChat(current='程思哲')
+    big = wxgui.Image(W, H, bytes(f.image(1).rgb))
+    px = bytearray(big.rgb)
+    for y in range(H - 80, H - 4):
+        for x in range(W - 400, W - 4):
+            px[(y * W + x) * 3:(y * W + x) * 3 + 3] = bytes((25, 172, 113))
+    check('a big green area is not a button', wxsend.send_button(wxgui.Image(W, H, bytes(px)), wxsend.Layout(f.image(1))) is None)
+
+    check('emoji-only name refused', run(FakeWeChat(), '🍀🍀')[:2] == ('abort', 'bad_name'))
+
+    # ---- the queue
+    t0 = 1_000_000.0
+    j = sendq.enqueue('wxid_a', '小王', '第一条', 'approved', now=t0)
+    check('enqueue: queued, position 1', j['status'] == 'queued' and j['position'] == 1, j)
+    try:
+        sendq.enqueue('wxid_a', '小王', ' 第一条 \n', 'approved', now=t0 + 1); check('duplicate refused (409)', False)
+    except sendq.QueueError as e:
+        check('duplicate refused (409)', e.status == 409 and e.code == 'duplicate' and e.extra['job_id'] == j['job_id'])
+    for i in range(9):
+        sendq.enqueue('wxid_a', '小王', f'第 {i + 2} 条', 'approved', now=t0 + 2)
+    try:
+        sendq.enqueue('wxid_a', '小王', '第十一条', 'approved', now=t0 + 3); check('11th job refused (429)', False)
+    except sendq.QueueError as e:
+        check('11th job refused (429)', e.status == 429 and e.code == 'busy' and e.extra.get('retry_after'))
+    check('positions count up', sendq.get(j['job_id'] + 3)['position'] == 4)
+    try:
+        sendq.enqueue('wxid_a', '小王', '', 'approved'); check('empty refused', False)
+    except sendq.QueueError as e:
+        check('empty refused', e.code == 'empty')
+    try:
+        sendq.enqueue('wxid_a', '小王', 'x' * (sendq.MAX_TEXT + 1), 'approved'); check('too long refused', False)
+    except sendq.QueueError as e:
+        check('too long refused', e.code == 'too_long')
+    # expiry: everything queued at t0 is older than EXPIRE_SECS now
+    c = sendq.conn(); sendq.expire(c, t0 + sendq.EXPIRE_SECS + 10); c.commit(); c.close()
+    st = sendq.get(j['job_id'])
+    check('stale queued job expires as failed, never sent late', st['status'] == 'failed' and st['error'] == 'expired', st)
+    shutil.rmtree(TMP + '/q', ignore_errors=True)
+    os.remove(sendq.PATH)
+
+    a = sendq.enqueue('wxid_a', '小王', '甲', 'allowlist')['job_id']
+    b = sendq.enqueue('wxid_b', '程思哲', '乙', 'approved')['job_id']
+    j1 = sendq.claim()
+    check('claim: oldest first', j1 and j1['id'] == a)
+    check('claim: only one job in flight', sendq.claim() is None)
+    check('in flight shows sending/gui', sendq.get(a)['status'] == 'sending' and sendq.get(a)['phase'] == 'gui')
+    sendq.submitted(a, int(time.time()), None, None)
+    check('after Enter: sending/verifying', sendq.get(a)['phase'] == 'verifying')
+    found = {}
+    sendq.verify_pass(lambda r: found.get(r['id']))
+    check('not found yet: still verifying', sendq.get(a)['status'] == 'sending')
+    found[a] = 4242
+    sendq.verify_pass(lambda r: found.get(r['id']))
+    st = sendq.get(a)
+    check('found in the database: sent with msg_id', st['status'] == 'sent' and st['msg_id'] == 4242, st)
+    j2 = sendq.claim()
+    check('next job only after the first is done', j2 and j2['id'] == b)
+    sendq.submitted(b, int(time.time()), None, None)
+    sendq.verify_pass(lambda r: None, now=time.time() + sendq.VERIFY_SECS + 1)
+    st = sendq.get(b)
+    check('not found in time: uncertain, no retry', st['status'] == 'uncertain' and st['error'] == 'not_in_db', st)
+    check('uncertain job is not claimed again', sendq.claim() is None)
+    sendq.verify_pass(lambda r: 77 if r['id'] == b else None, now=time.time() + 60)
+    st = sendq.get(b)
+    check('late confirmation turns uncertain into sent', st['status'] == 'sent' and st['msg_id'] == 77 and '迟到' in (st.get('note') or ''), st)
+
+    # ---- the sender loop (fake window), restart recovery
+    os.remove(sendq.PATH)
+    stale = sendq.enqueue('wxid_x', '某人', '重启前', 'approved')['job_id']
+    sendq.claim()
+    c = sendq.conn(); c.execute("update send_queue set phase='enter' where id=?", (stale,)); c.commit(); c.close()
+    job = sendq.enqueue('wxid_b', '程思哲', '循环里发的', 'approved')['job_id']
+    fw = FakeWeChat(current='小王')
+    real_tess, real_cool, real_verify = wxsend.tesseract, sendq.COOLDOWN, sendq.VERIFY_SECS
+    sendq.COOLDOWN = 0; sendq.VERIFY_SECS = 1
+    orig_sender = wxsend.Sender
+    wxsend.Sender = lambda g, log=print: orig_sender(g, ocr=fw.ocr, sleep=lambda s: None, log=log, shots=TMP + '/shots')
+    rounds = {'n': 0}
+    def stop():
+        rounds['n'] += 1
+        return sendq.get(job)['status'] != 'queued' or rounds['n'] > 50
+    wxsend.loop(lambda *a: None, lambda: fw, stop=stop)
+    wxsend.Sender = orig_sender; sendq.COOLDOWN = real_cool
+    st = sendq.get(stale)
+    check('restart at Enter: old job uncertain, not resent', st['status'] == 'uncertain', st)
+    st = sendq.get(job)
+    check('loop: job typed and waiting for confirmation', st['status'] == 'sending' and st['phase'] == 'verifying' and fw.sent == [('程思哲', '循环里发的')], (st, fw.sent))
+    sendq.VERIFY_SECS = real_verify
+    os.remove(sendq.PATH)
+    g = sendq.enqueue('wxid_y', '某人', '重启前2', 'approved')['job_id']; sendq.claim()
+    wxsend.loop(lambda *a: None, lambda: fw, stop=lambda: True)
+    check('restart before Enter: old job failed (nothing was sent)', sendq.get(g)['status'] == 'failed')
+
+    # ---- HTTP: drafts, allowlist, status, approval on the page
+    import app, ctx, apikeys, tg, pages, api  # noqa: E402
+    from tgfake import Fake  # noqa: E402
+    from http.server import ThreadingHTTPServer  # noqa: E402
+    os.remove(sendq.PATH)
+    class K:
+        state = 'ok'; capture_note = ''
+        pending = staticmethod(lambda: False); capturer_alive = staticmethod(lambda: True)
+    class IKs: state = 'ok'
+    ctx.init_store(); ctx.APIKEYS = apikeys.ApiKeys(); ctx.IK = IKs
+    ctx.TGS = tg.Service(TMP, ctx.db, ctx.log, adapter=Fake())
+    c = ctx.db()
+    c.execute("insert into chats(chat,name,last_local) values('wxid_a','小王',1), ('wxid_b','程思哲',1), ('wxid_c','重名',1), ('wxid_d','重 名',1)")
+    c.execute("insert into msgs(chat,local_id,ts,type,sender,text) values('wxid_b',1,?,1,'程思哲','在吗')", (int(time.time()),))
+    c.commit(); c.close()
+    key = ctx.APIKEYS.create('测试')['key']
+    srv = ThreadingHTTPServer(('127.0.0.1', 0), app.make_handler(K)); B = f'http://127.0.0.1:{srv.server_address[1]}'
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    def call(path, method='GET', body=None):
+        h = {'Authorization': 'Bearer ' + key}
+        data = json.dumps(body).encode() if body is not None else None
+        if data: h['Content-Type'] = 'application/json'
+        try:
+            r = urllib.request.urlopen(urllib.request.Request(B + path, data=data, headers=h, method=method)); return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read() or b'{}')
+    def form(path, **kv):
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *a, **k): return None
+        try:
+            r = urllib.request.build_opener(NoRedirect).open(urllib.request.Request(B + path, data=urllib.parse.urlencode(kv).encode(), method='POST'))
+            return r.status, r.read().decode()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode()
+
+    if os.path.exists(sendq.ALIVE):
+        os.remove(sendq.ALIVE)                     # left by the loop test above
+    code, r = call('/api/send', 'POST', {'chat': 'wxid_b', 'text': '你好'})
+    check('no sender here (desktop): WeChat send refused', code == 400 and r.get('error') == 'wechat_send_unsupported', (code, r))
+    open(sendq.ALIVE, 'w').write('x')              # the sender is up
+    code, r = call('/api/send', 'POST', {'chat': 'wxid_b', 'text': '你好'})
+    check('not allowlisted: draft, pending_approval', code == 200 and r['status'] == 'pending_approval' and r['draft_id'], (code, r))
+    draft = r['draft_id']
+    check('no job created for a draft', not os.path.exists(sendq.PATH) or sendq.recent() == [])
+    home = urllib.request.urlopen(B + '/').read().decode()
+    check('WeChat draft card has a two-step send button', 'action="/wx/send"' in home and '再点一次：用微信发给 程思哲' in home)
+    # ---- editing a draft on the page before approving it
+    check('draft card has an edit button and a hidden edit form', 'onclick="eddraft(this)"' in home and 'action="/drafts/edit"' in home
+          and 'name="v" value="' + api.draft_version('你好') + '"' in home)
+    check('no textarea on the page until editing starts (auto refresh keeps working)', '<textarea' not in home)
+    v0 = api.draft_version('你好')
+    code, body = form('/drafts/edit', id=str(draft), body='你好，改过的\r\n第二行 ', v=v0)
+    check('edit saved', code == 303 and api.draft_get(draft)['body'] == '你好，改过的\n第二行', (code, api.draft_get(draft)))
+    v1 = api.draft_version('你好，改过的\n第二行')
+    code, body = form('/drafts/edit', id=str(draft), body='基于旧版本的修改', v=v0)
+    check('edit based on an old version refused (409), text kept', code == 409 and '被改过' in body and api.draft_get(draft)['body'] == '你好，改过的\n第二行')
+    code, body = form('/drafts/edit', id=str(draft), body='   ', v=v1)
+    check('empty edit refused', code == 409 and api.draft_get(draft)['body'] == '你好，改过的\n第二行')
+    code, body = form('/drafts/edit', id=str(draft), body='x' * 4001, v=v1)
+    check('over-long edit refused', code == 409)
+    code, body = form('/drafts/edit', id='abc', body='x', v=v1)
+    check('bad id refused', code == 409)
+    code, body = form('/wx/send', id=str(draft), v=v0)
+    check('send with the old (pre-edit) version refused, nothing queued', code == 409 and '内容已经变了' in body and sendq.recent() == [])
+    code, body = form('/wx/send', id=str(draft))
+    check('send without a version refused', code == 409 and sendq.recent() == [])
+    req = urllib.request.Request(B + '/drafts/edit', data=urllib.parse.urlencode({'id': draft, 'body': 'x', 'v': v1}).encode(),
+                                 headers={'Origin': 'https://evil.example'}, method='POST')
+    try:
+        urllib.request.urlopen(req); check('edit from another origin refused (CSRF)', False)
+    except urllib.error.HTTPError as e:
+        check('edit from another origin refused (CSRF)', e.code == 403 and api.draft_get(draft)['body'] == '你好，改过的\n第二行')
+    home = urllib.request.urlopen(B + '/').read().decode()
+    check('page shows the edited text and its new version', '你好，改过的' in home and 'value="' + v1 + '"' in home)
+
+    code, body = form('/wx/send', id=str(draft), v=v1)
+    jobs = sendq.recent()
+    check('approved on the page: the edited text is queued as one job, draft hidden',
+          code == 303 and len(jobs) == 1 and jobs[0]['via'] == 'approved' and jobs[0]['status'] == 'queued'
+          and api.draft_get(draft)['hidden'] == 1, (code, jobs))
+    c = sendq.conn(); qt = c.execute('select text from send_queue').fetchone()[0]; c.close()
+    check('queued text is the saved edit', qt == '你好，改过的\n第二行', qt)
+    code, body = form('/drafts/edit', id=str(draft), body='发出后再改', v=v1)
+    check('editing a draft that was already sent is refused', code == 409 and '已经发出' in body)
+    code, body = form('/wx/send', id=str(draft), v=v1)
+    check('approving the same draft twice does not queue twice', len(sendq.recent()) == 1)
+
+    form('/wx/allow', add='wxid_a')
+    check('allowlist saved', sendq.allowed() == ['wxid_a'])
+    s = urllib.request.urlopen(B + '/settings').read().decode()
+    check('settings shows the WeChat allowlist', '微信直接发送白名单' in s and 'wxid_a' in s)
+    code, r = call('/api/send', 'POST', {'chat': 'wxid_a', 'text': '直发'})
+    check('allowlisted: queued at once with job_id and position', code == 200 and r['status'] == 'queued' and r['job_id'] and r['position'] == 2, (code, r))
+    jid = r['job_id']
+    code, r = call('/api/send', 'POST', {'chat': 'wxid_a', 'text': '直发'})
+    check('same text again: 409 duplicate', code == 409 and r['error'] == 'duplicate' and r['job_id'] == jid, (code, r))
+    code, r = call(f'/api/send_status/{jid}')
+    check('send_status: queued with position', code == 200 and r['status'] == 'queued' and r['position'] == 2, r)
+    check('send_status: unknown id 404', call('/api/send_status/99999')[0] == 404)
+    code, r = call('/api/send_status')
+    check('send_status list', code == 200 and len(r) == 2)
+    form('/wx/allow', add='wxid_c')
+    code, r = call('/api/send', 'POST', {'chat': 'wxid_c', 'text': '重名测试'})
+    check('ambiguous name (重名 vs 重 名): 409, not queued', code == 409 and r['error'] == 'ambiguous_name', (code, r))
+    for i in range(8):
+        call('/api/send', 'POST', {'chat': 'wxid_a', 'text': f'填满 {i}'})
+    code, r = call('/api/send', 'POST', {'chat': 'wxid_a', 'text': '第十一条'})
+    check('queue full: 429 busy', code == 429 and r['error'] == 'busy', (code, r))
+    check('unknown WeChat chat refused', call('/api/send', 'POST', {'chat': 'wxid_zz', 'text': 'x'})[1].get('error') == 'unknown_chat')
+
+    # confirmation against brief's copy of the database
+    os.remove(sendq.PATH)
+    j = api.wx_enqueue('wxid_b', '程思哲\n', 'approved')
+    sendq.claim(); ts = int(time.time())
+    sendq.submitted(j['job_id'], ts, None, None)
+    c = ctx.db()
+    c.execute("insert into msgs(chat,local_id,ts,type,sender,text) values('wxid_b',2,?,1,'我','程思哲')", (ts - 30,))   # older: not it
+    c.execute("insert into msgs(chat,local_id,ts,type,sender,text) values('wxid_a',2,?,1,'我','程思哲')", (ts + 1,))   # other chat
+    c.execute("insert into msgs(chat,local_id,ts,type,sender,text) values('wxid_b',3,?,1,'程思哲','程思哲')", (ts + 1,))  # not from me
+    c.commit()
+    sendq.verify_pass(api.wx_find_sent)
+    check('db check ignores older / other chat / other sender rows', sendq.get(j['job_id'])['status'] == 'sending')
+    cur = c.execute("insert into msgs(chat,local_id,ts,type,sender,text) values('wxid_b',4,?,1,'我','程思哲')", (ts + 1,)); c.commit()
+    sendq.verify_pass(api.wx_find_sent)
+    st = sendq.get(j['job_id'])
+    check('db check: our row found, job sent with its msg_id', st['status'] == 'sent' and st['msg_id'] == cur.lastrowid, st)
+    c.close()
+    page = urllib.request.urlopen(B + '/').read().decode()
+    check('home page lists the send record', 'id="sendq"' in page and '已发出' in page)
+    # ---- compose box on the WeChat chat page: straight into the queue (the user typed it), status shown live
+    import re as _re
+    h = urllib.request.urlopen(B + '/chat?c=wxid_b').read().decode()
+    nn = _re.search(r'name="n" value="([0-9a-f]+)"', h)
+    check('WeChat chat page has the compose box and the send status block', 'action="/chat/send"' in h and nn and 'id="sendqbox"' in h
+          and 'placeholder="发给 程思哲"' in h and '核对会话标题' in h)
+    before = len(sendq.recent(None, 50))
+    code, body = form('/chat/send', c='wxid_b', text='网页直接发的\r\n两行', n=nn.group(1))
+    jobs = sendq.recent('wxid_b', 50)
+    check('compose: queued at once (not a draft), via page', code == 303 and len(sendq.recent(None, 50)) == before + 1
+          and jobs[0]['via'] == 'page' and jobs[0]['status'] == 'queued' and not api.draft_list('wxid_b'), (code, jobs[:1]))
+    c = sendq.conn(); qt = c.execute('select text from send_queue order by id desc limit 1').fetchone()[0]; c.close()
+    check('compose: queued text is what was typed', qt == '网页直接发的\n两行', qt)
+    code, body = form('/chat/send', c='wxid_b', text='网页直接发的\r\n两行', n=nn.group(1))
+    check('compose: same form posted twice queues once', code == 303 and len(sendq.recent(None, 50)) == before + 1)
+    code, body = form('/chat/send', c='wxid_b', text='网页直接发的\r\n两行', n='other1')
+    check('compose: same text again from a new form: 409 duplicate shown', code == 409 and len(sendq.recent(None, 50)) == before + 1)
+    code, body = form('/chat/send', c='wxid_c', text='重名', n='other2')
+    check('compose: ambiguous chat name refused (409)', code == 409 and '重名' in body)
+    code, body = form('/chat/send', c='wxid_zz', text='x', n='other3')
+    check('compose: unknown chat refused', code == 404)
+    frag = urllib.request.urlopen(B + '/wx/sendq?c=wxid_b').read().decode()
+    check('status fragment: the job, live while queued', 'data-live=1' in frag and '排队中' in frag and '网页直接发' in frag, frag[:300])
+    jid2 = jobs[0]['job_id']
+    c = sendq.conn(); c.execute("update send_queue set state='sent', phase=null, msg_id=1 where id=?", (jid2,))
+    c.execute("update send_queue set state='failed', phase=null where state in ('queued','sending')"); c.commit(); c.close()
+    frag = urllib.request.urlopen(B + '/wx/sendq?c=wxid_b').read().decode()
+    check('status fragment: sent, polling stops', '已发出' in frag and 'data-live' not in frag, frag[:300])
+    os.remove(sendq.ALIVE)
+    real_lazy = api.runenv.LAZYCAT; api.runenv.LAZYCAT = False
+    h = urllib.request.urlopen(B + '/chat?c=wxid_b').read().decode()
+    check('no compose box when the sender is not running', 'action="/chat/send"' not in h)
+    code, body = form('/chat/send', c='wxid_b', text='发不了', n='other4')
+    check('compose refused when the sender is not running', code == 403)
+    api.runenv.LAZYCAT = real_lazy
+    srv.shutdown()
+finally:
+    shutil.rmtree(TMP, ignore_errors=True)
+
+print('ALL PASS' if ok else 'SOME FAILED')
+sys.exit(0 if ok else 1)

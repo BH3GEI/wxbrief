@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """End to end: the real HTTP server and pages, with a fake Telegram adapter and a fake WeChat store."""
-import json, os, shutil, sys, tempfile, threading, time, urllib.request, urllib.error
+import json, os, shutil, sys, tempfile, threading, time, urllib.request, urllib.error, urllib.parse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TMP = tempfile.mkdtemp(dir=os.path.join(HERE, '..'))
@@ -139,11 +139,49 @@ try:
     check('keys page: three agent texts per key', h.count('data-w=') == 3 and 'data-w="telegram"' in h and 'data-w="wechat"' in h)
 
     # ---- approval flow: click send on the draft
+    import api as _api
+    dv = _api.draft_version(_api.draft_get(did)['body'])
     code, _ = form('/tg/send', id=str(did))
+    check('send without the shown version is refused (409), nothing sent', code == 409 and len(fake.sent) == n)
+    code, _ = form('/tg/send', id=str(did), v=dv)
     check('approving sends the draft', code == 303 and fake.sent[-1][1] == '好的，今晚交' and len(fake.sent) == n + 1)
     check('draft is cleared after sending', not [d for d in call('/api/drafts')[1] if d['id'] == did])
     check('sent log lists both', [x['via'] for x in ctx.TGS.sent_log()] == ['approved', 'direct'])
-    code, _ = form('/tg/send', id=str(did)); check('approving twice does not send twice', len(fake.sent) == n + 1)
+    code, _ = form('/tg/send', id=str(did), v=dv); check('approving twice does not send twice', len(fake.sent) == n + 1)
+
+    # ---- compose box on the chat page: typed by the user, sent at once (no approval step), once per form
+    import re as _re
+    code, h = call('/chat?c=tg:u7', raw=True); h = h.decode()
+    nn = _re.search(r'name="n" value="([0-9a-f]+)"', h)
+    check('Telegram chat page has the compose box', 'action="/chat/send"' in h and 'name="text"' in h and nn and '立即发出' in h)
+    n3 = len(fake.sent)
+    code, _ = form('/chat/send', c='tg:u7', text='网页里直接打的', n=nn.group(1))
+    check('compose: sent at once to a chat not on the allowlist', code == 303 and len(fake.sent) == n3 + 1 and fake.sent[-1][1] == '网页里直接打的')
+    check('compose: logged as typed on the page', ctx.TGS.sent_log()[0]['via'] == 'page')
+    code, _ = form('/chat/send', c='tg:u7', text='网页里直接打的', n=nn.group(1))
+    check('compose: same form posted twice sends once', code == 303 and len(fake.sent) == n3 + 1)
+    code, _ = form('/chat/send', c='tg:u7', text='   ', n='fresh1')
+    check('compose: empty text refused', code == 400 and len(fake.sent) == n3 + 1)
+    code, _ = form('/chat/send', c='tg:u7', text='没有 nonce')
+    check('compose: form without nonce not sent', len(fake.sent) == n3 + 1)
+    code, _ = form('/chat/send', c='tg:u93372553', text='x', n='fresh2')
+    check('compose: BotFather refused', code == 403 and len(fake.sent) == n3 + 1)
+    code, _ = form('/chat/send', c='tg:u404', text='x', n='fresh3')
+    check('compose: unknown Telegram chat refused', code == 403 and len(fake.sent) == n3 + 1)
+    code, _ = form('/chat/send', c='tg:me', text='给收藏夹', n='fresh4')
+    check('compose: Saved Messages works', code == 303 and fake.sent[-1][1] == '给收藏夹')
+    code, h = call('/chat?c=tg:u93372553', raw=True)
+    check('no compose box on BotFather', 'action="/chat/send"' not in h.decode())
+    code, h = call('/chat?c=wxid_a', raw=True)
+    check('no compose box on WeChat chats when this machine cannot send', 'action="/chat/send"' not in h.decode())
+    code, _ = form('/chat/send', c='wxid_a', text='x', n='fresh5')
+    check('compose: WeChat refused when this machine cannot send', code == 403)
+    req = urllib.request.Request(B + '/chat/send', data=urllib.parse.urlencode({'c': 'tg:u7', 'text': 'csrf', 'n': 'fresh6'}).encode(),
+                                 headers={'Origin': 'https://evil.example'}, method='POST')
+    try:
+        urllib.request.urlopen(req); check('compose from another origin refused (CSRF)', False)
+    except urllib.error.HTTPError as e:
+        check('compose from another origin refused (CSRF)', e.code == 403 and fake.sent[-1][1] == '给收藏夹')
 
     # ---- refresh button + auto refresh
     # ---- allowlist: chats agents may send to without approval

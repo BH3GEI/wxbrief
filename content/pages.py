@@ -1,11 +1,11 @@
 """The phone-sized web pages. Static CSS / JS live in web/."""
-import html, json, os, threading, time
+import html, json, os, secrets, threading, time
 import proxyctl
 import urllib.parse
 from urllib.parse import parse_qs
 
-import ctx, tg, runenv, tgbot
-from api import agent_line, api, draft_list, rows_json
+import ctx, tg, runenv, tgbot, sendq
+from api import agent_line, api, draft_list, draft_version, hidden_for_agents, rows_json, wx_can_send
 from ctx import INGEST_NOW, STATE, db
 
 
@@ -18,20 +18,104 @@ def _asset(name):
 def drafts_html(drafts):
     if not drafts:
         return ''
-    out = ['<div class="drafts"><h4 class="dh">建议回复 <span class="sub">agent 起草，复制、发送或忽略</span></h4>']
+    e = html.escape
+    out = ['<div class="drafts"><h4 class="dh">建议回复 <span class="sub">agent 起草，复制、编辑、发送或忽略</span></h4>']
     for d in drafts:
-        out.append(f'<div class="draft"><div class="sub">给 {html.escape(d["chat_name"])}</div>'
-                   f'<div class="db">{html.escape(d["body"])}</div>'
-                   + (f'<div class="sub">{html.escape(d["note"])}</div>' if d['note'] else '') +
-                   f'<div class="da"><button class="pri" type="button" onclick="cpdraft(this)" data-t="{html.escape(d["body"], quote=True)}">复制</button>'
-                   + (f'<form class="inline two" method="post" action="/tg/send"><input type="hidden" name="id" value="{d["id"]}">'
-                      f'<button class="pri" data-ask="再点一次：发给 {html.escape(d["chat_name"])}">发送</button></form>' if tg.is_tg(d['chat']) else '') +
+        v = draft_version(d['body'])
+        hid = f'<input type="hidden" name="id" value="{d["id"]}"><input type="hidden" name="v" value="{v}">'
+        if tg.is_tg(d['chat']):
+            send = (f'<form class="inline two send" method="post" action="/tg/send">{hid}'
+                    f'<button class="pri" data-ask="再点一次：发给 {e(d["chat_name"])}">发送</button></form>')
+        elif wx_can_send():
+            send = (f'<form class="inline two send" method="post" action="/wx/send">{hid}'
+                    f'<button class="pri" data-ask="再点一次：用微信发给 {e(d["chat_name"])}">发送</button></form>')
+        else:
+            send = ''
+        out.append(f'<div class="draft"><div class="sub">给 {e(d["chat_name"])}</div>'
+                   f'<div class="db">{e(d["body"])}</div>'
+                   f'<form class="edit" method="post" action="/drafts/edit" hidden>{hid}</form>'
+                   + (f'<div class="sub">{e(d["note"])}</div>' if d['note'] else '') +
+                   f'<div class="da"><button class="pri" type="button" onclick="cpdraft(this)" data-t="{e(d["body"], quote=True)}">复制</button>'
+                   + send +
+                   '<button type="button" class="edb" onclick="eddraft(this)">编辑</button>'
                    f'<form class="inline two" method="post" action="/drafts/dismiss">'
                    f'<input type="hidden" name="id" value="{d["id"]}"><button data-ask="确认不再显示">忽略</button></form>'
                    f'<span class="sub" style="margin-left:8px">{fmt(d["created"])}</span></div></div>')
     return ''.join(out) + '</div>' + DRAFT_JS + TWO_JS
 
 DRAFT_JS = '<script>' + _asset('drafts.js') + '</script>'
+
+VIA_TEXT = {'allowlist': '白名单', 'approved': '你确认的', 'page': '网页直接发'}
+SENDQ_TEXT = {'queued': '排队中', 'sending': '发送中', 'sent': '已发出', 'uncertain': '不确定', 'failed': '未发出'}
+
+def sendq_html(chat=None):
+    """Recent WeChat send jobs (last 24 hours), newest first."""
+    if not os.path.exists(sendq.PATH):
+        return ''
+    jobs = [j for j in sendq.recent(chat, 8) if j['created'] > time.time() - 86400]
+    if not jobs:
+        return ''
+    live = any(j['status'] in ('queued', 'sending') or (j['status'] == 'uncertain' and j['created'] > time.time() - sendq.LATE_SECS - 120)
+               for j in jobs)
+    out = [f'<div class="drafts" id="sendq"{" data-live=1" if live else ""}><h4 class="dh">微信发送 <span class="sub">最近 24 小时</span></h4>']
+    for j in jobs:
+        st = SENDQ_TEXT.get(j['status'], j['status'])
+        if j['status'] == 'queued':
+            st += f'（第 {j.get("position") or 1} 位）'
+        if j['status'] == 'sending' and j.get('phase') == 'verifying':
+            st += '（核对中）'
+        cls = ' class="err"' if j['status'] in ('failed', 'uncertain') else ''
+        shot = f' <a class="file" href="/wx/shot/{j["job_id"]}">截图</a>' if j.get('screenshot') else ''
+        out.append(f'<div class="draft"><div class="sub">给 {html.escape(j["chat_name"] or j["chat"])} · {fmt(j["created"])} · '
+                   f'{VIA_TEXT.get(j["via"], "你确认的")}</div>'
+                   f'<div><b{cls}>{st}</b>{shot}</div>'
+                   + (f'<div class="sub">{html.escape(j["note"])}</div>' if j.get('note') else '') + '</div>')
+    return ''.join(out) + '</div>'
+
+def can_compose(cid):
+    """Chats the compose box is shown on: WeChat chats when this machine can send, Telegram chats the user has
+    (not BotFather or the bot side of agent topics, not agent bot topics themselves)."""
+    if not cid or tgbot.is_bot(cid) or cid in hidden_for_agents():
+        return False
+    if tg.is_tg(cid):
+        if cid == 'tg:me':
+            return True
+        c = db()
+        try:
+            return bool(c.execute('select 1 from tg_dialogs where chat=?', (cid,)).fetchone())
+        finally:
+            c.close()
+    return wx_can_send()
+
+COMPOSE_NONCES = {}                 # nonce -> time used: a form submitted twice (double tap, resend) sends once
+
+def nonce_fresh(n):
+    """True the first time a compose form's nonce is seen."""
+    now = time.time()
+    for k, t in list(COMPOSE_NONCES.items()):
+        if t < now - 86400:
+            COMPOSE_NONCES.pop(k, None)
+    if not n or n in COMPOSE_NONCES:
+        return False
+    COMPOSE_NONCES[n] = now
+    return True
+
+def nonce_release(n):
+    """The send failed: the same form may be submitted again."""
+    COMPOSE_NONCES.pop(n, None)
+
+def compose_html(cid, name):
+    if not can_compose(cid):
+        return ''
+    e = html.escape
+    how = '立即发出' if tg.is_tg(cid) else '进入微信发送队列，核对会话标题后发出'
+    return (f'<form class="compose" method="post" action="/chat/send" onsubmit="return wxbCompose(this)">'
+            f'<input type="hidden" name="c" value="{e(cid, quote=True)}"><input type="hidden" name="n" value="{secrets.token_hex(8)}">'
+            f'<textarea name="text" rows="3" maxlength="{4096 if tg.is_tg(cid) else sendq.MAX_TEXT}" placeholder="发给 {e(name, quote=True)}" required></textarea>'
+            f'<div class="da"><button class="pri">发送</button> <span class="sub">{how}</span></div></form>'
+            + COMPOSE_JS)
+
+COMPOSE_JS = '<script>' + _asset('compose.js') + '</script>'
 
 # ---------------- web ----------------
 CSS = _asset('style.css')
@@ -162,6 +246,7 @@ def home(K, q):
                    '密钥有问题，读不到新消息 · 去设置处理 →</a>')
     if not s:
         out.append(drafts_html([d for d in draft_list() if not tg.is_tg(d['chat'])]))
+        out.append(sendq_html())
     if K.state == 'ok' and STATE['error']:
         out.append(f'<div class="err">{html.escape(STATE["error"])}</div>')
     if s:
@@ -302,7 +387,7 @@ def tg_home(q):
     if sent:
         out.append('<details style="margin-top:18px"><summary class="na" style="cursor:pointer">已发送（最近 30 条）</summary>' +
                    ''.join(f'<div class="m"><span class="sub">{fmt(x["ts"])} · {html.escape(x["chat_name"] or x["chat"])} · '
-                           f'{"直接发送" if x["via"] == "direct" else "你确认后发送"}</span><br>{html.escape(x["body"])}</div>' for x in sent) +
+                           f'{ {"direct": "直接发送", "page": "网页直接发", "allowlist": "白名单直发"}.get(x["via"], "你确认后发送")}</span><br>{html.escape(x["body"])}</div>' for x in sent) +
                    '</details>')
     out.append(f'<p class="sub">{auto_toggle()}' + (' · 正在更新会话列表…' if TG_BG['running'] else '') + '</p>')
     # while the list is being read, check every 2 s instead of 10 s; the page reloads once, when it is ready
@@ -345,6 +430,9 @@ def chat(q):
         out.append(msg_html(r))
     waiting = '正在从 Telegram 读取最近的消息…' if tg.is_tg(cid) and not rows else ''
     out.append(f'</div><div id="syncnote" class="sub syncnote"{"" if waiting else " hidden"}>{waiting}</div>' + OLDER_JS + SYNC_JS)
+    if not tg.is_tg(cid) and not isbot:
+        out.append(f'<div id="sendqbox" data-chat="{html.escape(cid, quote=True)}">{sendq_html(cid)}</div>')
+    out.append(compose_html(cid, name))
     if isbot:      # remember what has been read, for the unread badge on the folded bot row
         out.append(f"<script>try{{localStorage.setItem({json.dumps('wxb_seen_' + cid)},'{top}')}}catch(e){{}}</script>")
     return page(name, ''.join(out), 'tab=chat&c=' + urllib.parse.quote(cid))
@@ -531,9 +619,45 @@ def settings_page(K):
              '<button class="pri">保存</button></form></details></div>')
     out.append(''.join(t))
     out.append(allow_settings())
+    out.append(wx_allow_settings())
     out.append(proxy_settings(st['proxy']))
     out.append(bots_settings())
     return page('设置', ''.join(out) + TWO_JS)
+
+def wx_allow_settings():
+    """WeChat chats agents may send to without approval. Only where a sender exists (Lazycat)."""
+    if not wx_can_send():
+        return ''
+    e = html.escape
+    allow = sendq.allowed()
+    c = db()
+    try:
+        chats = c.execute("select c.chat, c.name from chats c left join (select chat, max(ts) t from msgs group by chat) m "
+                          "on m.chat=c.chat where c.chat not like 'tg%' order by m.t desc limit 300").fetchall()
+    finally:
+        c.close()
+    names = {r[0]: r[1] for r in chats}
+    alive = sendq.sender_alive()
+    out = ['<div class="sec" id="wxallow"><h3>微信直接发送白名单</h3>',
+           '<p class="sub">名单里的微信会话，agent 用 /api/send 发消息会直接进入发送队列，不再进草稿等你确认；其余会话照旧要你点两次「发送」。'
+           '发送时会在云微信里打开会话，核对标题和输入框后点微信的「发送」按钮（从不按回车），再到微信库里确认发出。</p>',
+           f'<p class="sub">发送进程：{"在线" if alive else "<span class=err>离线</span>（队列会等它）"}</p>']
+    if allow:
+        out.append('<ul>')
+        for ch in allow:
+            out.append(f'<li><b>{e(names.get(ch) or ch)}</b> <span class="sub">{e(ch)}</span> '
+                       f'<form class="inline" method="post" action="/wx/allow" style="display:inline"><input type="hidden" name="del" value="{e(ch)}">'
+                       '<button class="del">移除</button></form></li>')
+        out.append('</ul>')
+    else:
+        out.append('<p>名单是空的。</p>')
+    opts = ''.join(f'<option value="{e(r[0])}">{e(r[1] or r[0])}{"（群）" if r[0].endswith("@chatroom") else ""}</option>'
+                   for r in chats if r[0] not in allow)
+    if opts:
+        out.append('<form class="two" method="post" action="/wx/allow"><select name="add">' + opts + '</select>'
+                   '<button class="pri" data-ask="再点一次：以后 agent 可以不经确认直接用微信给它发消息">加入白名单</button></form>')
+    out.append('</div>')
+    return ''.join(out)
 
 def allow_settings():
     """The allowlist: Telegram chats agents may send to directly, picked from the cached dialogs."""
