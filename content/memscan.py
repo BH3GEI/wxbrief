@@ -149,12 +149,12 @@ class _MachReader:
         self.cur = ctypes.c_uint64(0)
 
     def regions(self):
-        VM_REGION_BASIC_INFO_64, COUNT = 9, 8
+        VM_REGION_BASIC_INFO_64, COUNT = 9, 9
         info = (ctypes.c_uint32 * COUNT)()
-        count = ctypes.c_uint32(COUNT)
         name = ctypes.c_uint32(0)
         while True:
             size = ctypes.c_uint64(0)
+            count = ctypes.c_uint32(COUNT)
             kr = self.lib.mach_vm_region(self.task, ctypes.byref(self.cur), ctypes.byref(size),
                                          VM_REGION_BASIC_INFO_64, info, ctypes.byref(count),
                                          ctypes.byref(name))

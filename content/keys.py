@@ -10,7 +10,7 @@ Two capture paths, picked by runtime:
 Saved state (VAR dir, mode 600): pass.bin (passphrase, gdb path only) and keys.json
 (salt -> [raw key hexes], each verified against the db's first page before use).
 """
-import glob, hashlib, json, os, re, struct, subprocess, sys, threading, time
+import glob, hashlib, json, os, platform, re, select, shutil, struct, subprocess, sys, threading, time
 import runenv, wxdb
 
 VAR = runenv.var_dir()
@@ -47,6 +47,7 @@ class Keys:
         self._note = ''
         self.cancel = False
         self.gdb = None
+        self.lldb = None
         self._pass_mtime = self._mtime(PASS)
         self.scan_proc = None
 
@@ -104,9 +105,32 @@ class Keys:
         self.start_capture(path)
         return None
 
+    def _detach_lldb(self):
+        pr = self.lldb
+        if not pr or pr.poll() is not None:
+            self.lldb = None
+            return
+        try:
+            if pr.stdin and not pr.stdin.closed:
+                pr.stdin.write('detach\nquit\n')
+                pr.stdin.flush()
+                pr.stdin.close()
+        except OSError:
+            pass
+        try:
+            pr.wait(10)
+        except Exception:
+            try:
+                pr.terminate()
+                pr.wait(5)
+            except Exception:
+                pass
+        self.lldb = None
+
     def release(self):
-        """Detach gdb cleanly: SIGINT stops the 'continue', the script then detaches and removes the
-        breakpoint. Never SIGKILL gdb while attached, or the int3 stays in WeChat's code."""
+        """Detach gdb/lldb cleanly: SIGINT stops gdb's 'continue' so it detaches and removes the
+        breakpoint; lldb detaches via stdin. Never SIGKILL while attached."""
+        self._detach_lldb()
         pr = self.gdb
         if not pr or pr.poll() is not None:
             return
@@ -206,6 +230,9 @@ class Keys:
         want_salt = page[:16].hex()
         try:
             while True:
+                if self.cancel:
+                    self.capture_note = '已取消'
+                    return
                 salt_pages = self._wanted_salts()
                 pids = memscan.find_pids()
                 if not pids:
@@ -222,6 +249,14 @@ class Keys:
                     continue
                 keys = found.get(want_salt)
                 if not keys:
+                    if sys.platform == 'darwin':
+                        if shutil.which('lldb'):
+                            self.log('key: memory scan found no cached key; falling back to lldb CCKeyDerivationPBKDF hook (WeChat 4.1.10+)')
+                            self._lldb_loop(probe_db)
+                            return
+                        self.capture_note = '未扫到明文密钥；微信 4.1.10+ 需要 lldb（请先运行 xcode-select --install）'
+                        time.sleep(30)
+                        continue
                     self.capture_note = '微信在运行但还没找到密钥（可能未登录完成），继续重试'
                     time.sleep(15)
                     continue
@@ -290,6 +325,107 @@ class Keys:
                     raise RuntimeError(f'sudo 扫描失败（exit {pr.returncode}）：{err}'.strip())
             found.update(memscan.extract(hexes, salt_pages)[0])
         return found
+
+    # ----- lldb hook (macOS WeChat 4.1.10+: passphrase via CCKeyDerivationPBKDF) -----
+    def _lldb_loop(self, probe_db):
+        """macOS WeChat 4.1.10+ no longer caches x'<key><salt>' in memory; it derives per-DB keys
+        via CommonCrypto's CCKeyDerivationPBKDF(alg, password, 32, salt, ...). Attach with lldb,
+        capture the 32-byte passphrase on re-login, verify against probe_db, and save pass.bin.
+        Follows TANGandXUE/wcdb-key-tool (MIT)."""
+        import memscan
+        page = open(probe_db, 'rb').read(wxdb.PS)
+        tried = set()
+        is_arm = platform.machine() in ('arm64', 'aarch64')
+        pw_reg, len_reg = ('x1', 'x2') if is_arm else ('rsi', 'rdx')
+        while True:
+            if self.cancel:
+                self.capture_note = '已取消'
+                return
+            pids = memscan.find_pids()
+            if not pids:
+                self.capture_note = '微信没有在运行：请打开微信并登录'
+                time.sleep(5)
+                continue
+            pid = pids[0]
+            script = (
+                'settings set target.preload-symbols false\n'
+                'settings set auto-confirm true\n'
+                f'process attach -p {pid}\n'
+                f"breakpoint set -n CCKeyDerivationPBKDF -c '${len_reg} == 32'\n"
+                'breakpoint command add 1\n'
+                f'memory read --size 1 --count 32 --format x ${pw_reg}\n'
+                'continue\n'
+                'DONE\n'
+                'process continue\n'
+            )
+            self.capture_note = f'已挂上微信（pid {pid}），请在微信内退出并重新登录以获取密钥（4.1.10+）'
+            self.log('key: lldb attach for pid', pid)
+            env = dict(os.environ, TERM='dumb')
+            pr = subprocess.Popen(['sudo', 'lldb'], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, text=True, env=env)
+            self.lldb = pr
+            try:
+                pr.stdin.write(script)
+                pr.stdin.flush()
+            except OSError:
+                pass
+            by = []
+            tail = []
+            try:
+                while True:
+                    if self.cancel:
+                        self._detach_lldb()
+                        self.capture_note = '已取消'
+                        return
+                    r, _, _ = select.select([pr.stdout], [], [], 1.0)
+                    if not r:
+                        if pr.poll() is not None:
+                            break
+                        continue
+                    line = pr.stdout.readline()
+                    if not line:
+                        break
+                    tail.append(line.strip())
+                    if len(tail) > 20:
+                        tail.pop(0)
+                    hx = _lldb_hex_bytes(line)
+                    if not hx:
+                        continue
+                    by.extend(hx)
+                    while len(by) >= 32:
+                        cand_hex = ''.join(by[:32])
+                        del by[:32]
+                        if cand_hex in tried:
+                            continue
+                        tried.add(cand_hex)
+                        cand = bytes.fromhex(cand_hex)
+                        if wxdb.key_ok(wxdb.derive(cand, page[:16]), page):
+                            self._detach_lldb()
+                            with self.lock:
+                                self.passphrase = cand
+                                self.cache = {}
+                                _write(PASS, cand)
+                                _write(KEYS, b'{}')
+                                self.state = 'ok'
+                            self.capture_note = 'captured'
+                            self.log('key: new passphrase captured via lldb and verified')
+                            return
+            finally:
+                self._detach_lldb()
+            if self.cancel:
+                self.capture_note = '已取消'
+                return
+            joined = ' '.join(tail)
+            if 'a terminal is required' in joined or 'askpass' in joined:
+                self.capture_note = '需要 sudo 输密码：请在「终端」里启动本程序后再试一次'
+                self.log('key:', self.capture_note)
+                time.sleep(30)
+            elif 'attach failed' in joined or 'unable to attach' in joined.lower():
+                self.capture_note = 'lldb 无法附加到微信进程（请确认已在恢复模式执行 csrutil enable --without debug）'
+                self.log('key:', self.capture_note)
+                time.sleep(30)
+            else:
+                time.sleep(2)
 
     # ----- gdb hook (Lazycat cloud WeChat) -----
     def _gdb_loop(self, probe_db):
@@ -366,6 +502,12 @@ end
 continue
 detach
 '''
+
+
+def _lldb_hex_bytes(line):
+    """Extract hex byte strings from an lldb `memory read --format x` line."""
+    m = re.match(r'\s*0x[0-9a-f]+:\s+((?:0x[0-9a-f]{2}\s*)+)$', line)
+    return re.findall(r'0x([0-9a-f]{2})', m.group(1)) if m else []
 
 
 def _write(path, data):
