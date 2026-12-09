@@ -746,7 +746,21 @@ try:
     form('/wx/allow', add='wxid_a')
     check('allowlist saved', sendq.allowed() == ['wxid_a'])
     s = urllib.request.urlopen(B + '/settings').read().decode()
-    check('settings shows the sendable list and the no-approval list', '微信可发送白名单' in s and '免确认直发' in s and 'wxid_a' in s)
+    check('settings shows the sendable list and the no-approval list', '微信可发送白名单' in s and 'Agent 直发' in s and 'wxid_a' in s)
+    sec = s[s.index('id="wxallow"'):]; sec = sec[:sec.index('id="proxy"') if 'id="proxy"' in sec else len(sec)]
+    check('settings: one table, one picker (no separate no-approval block)',
+          sec.count('<select') == 1 and sec.count('action="/wx/sendable"><select') == 1 and '加入免确认直发' not in sec
+          and '<h3>免确认直发' not in sec and '加入白名单' in sec, sec.count('<select'))
+    import re as _re
+    row = lambda ch: _re.search(r'<div class="wxrow">(?:(?!<div class="wxrow">).)*?' + _re.escape(ch) + r'.*?</div></div>', sec, _re.S).group(0)
+    check('settings: allowed row shows the switch on, with a one-tap off and 移除',
+          'Agent 直发：开' in row('wxid_a') and 'name="del" value="wxid_a"' in row('wxid_a') and row('wxid_a').count('action="/wx/allow"') == 1
+          and 'action="/wx/sendable"' in row('wxid_a') and '移除' in row('wxid_a'))
+    off = [ch for ch in sendq.sendable() if ch not in sendq.allowed()]
+    if off:
+        check('settings: other rows show the switch off, turning on needs two taps',
+              'Agent 直发：关' in row(off[0]) and 'class="inline two" method="post" action="/wx/allow"' in row(off[0])
+              and f'name="add" value="{off[0]}"' in row(off[0]))
     code, r = call('/api/send', 'POST', {'chat': 'wxid_a', 'text': '直发'})
     check('allowlisted: queued at once with job_id and position', code == 200 and r['status'] == 'queued' and r['job_id'] and r['position'] == 2, (code, r))
     jid = r['job_id']

@@ -64,7 +64,9 @@ main.enter{animation:pgin .16s ease-out}main.enter-back{animation:pgback .16s ea
  padding:8px 16px calc(8px + env(safe-area-inset-bottom));border-top:1px solid var(--line);display:flex;align-items:flex-end;gap:8px}
 .compose textarea{flex:1;min-width:0;margin:0;resize:none;min-height:44px;max-height:124px;padding:10px;field-sizing:content;overflow-y:auto}
 .compose button{margin:0;min-height:44px;flex:none}
-main:has(.compose){padding-bottom:0}
+main:has(.compose){padding-bottom:0;display:flex;flex-direction:column;min-height:100vh;min-height:100dvh;box-sizing:border-box}
+/* a short chat: the bar still sits at the bottom of the screen, not right under the last message */
+main>.compose{margin-top:auto}main>#sendqbox,main>#syncnote{margin-bottom:14px}
 /* home: the WeChat send block folded to one line when everything in it went out */
 details.sendq>summary{list-style:none;display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:44px;padding:4px 12px;
  border:1px solid var(--line);border-radius:10px;cursor:pointer}
@@ -77,3 +79,8 @@ summary{min-height:40px;padding:9px 0;cursor:pointer}
 a.back{display:inline-flex;align-items:center;justify-content:center;flex:none;min-width:44px;min-height:44px;padding:0 12px 0 8px;margin-left:-8px;
  color:var(--acc);font-size:16px;font-weight:600;border-radius:10px;-webkit-tap-highlight-color:transparent}
 a.back:active{background:color-mix(in srgb,var(--acc) 14%,transparent)}
+/* settings: the WeChat sendable list, one row per chat with its「Agent 直发」switch and 移除 */
+.wxlist{margin:8px 0}.wxrow{display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px;padding:8px 0;border-bottom:1px solid var(--line)}
+.wxname{flex:1 1 150px;min-width:0;overflow-wrap:anywhere}.wxbtns{display:flex;gap:8px;flex:none;margin-left:auto}.wxbtns button{margin:0;min-height:44px}
+button.tog{min-width:132px}button.tog.on{background:var(--acc);border-color:var(--acc);color:var(--bg);font-weight:600}
+form.wxadd{display:flex;gap:8px;align-items:center;margin-top:10px}form.wxadd select{flex:1;min-width:0;margin:0}form.wxadd button{margin:0;min-height:44px;flex:none}

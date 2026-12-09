@@ -259,7 +259,7 @@ def agent_line(base, key, which='all'):
     auth = f'地址 {base} ，每个请求加请求头 Authorization: Bearer {key} ；先 GET {base}/api/help?for={which} 看完整用法。'
     wx = ('微信：GET /api/chats?source=wechat 列会话，GET /api/messages?chat=会话ID&since=秒级时间戳 取消息，'
           'GET /api/search?q=关键词 搜索，GET /api/contacts?source=wechat 查通讯录（含没聊过的人），消息里有 media.url 的用 GET /api/media/消息ID 下载图片/视频/文件/语音原件（同名文件发过多次时按消息时间取对应那份；取不准时响应头带 X-Brief-Warning: same-name-file-uncertain，请提醒我核对版本）。'
-          '要回复时：POST /api/send，JSON {chat: 会话ID, text: 文本}。微信只能发给我在设置页勾选的「可发送白名单」里的会话，其余会话只生成草稿供我复制、绝不发送；名单内默认进草稿，等我在页面上点两次「发送」，我另设了「免确认直发」的直接进发送队列。返回 job_id 的用 GET /api/send_status/job_id 查结果（sent 才算发出）。也可以 POST /api/drafts 只起草。')
+          '要回复时：POST /api/send，JSON {chat: 会话ID, text: 文本}。微信只能发给我在设置页勾选的「可发送白名单」里的会话，其余会话只生成草稿供我复制、绝不发送；名单内默认进草稿，等我在页面上点两次「发送」，我在名单里打开了「Agent 直发」的直接进发送队列。返回 job_id 的用 GET /api/send_status/job_id 查结果（sent 才算发出）。也可以 POST /api/drafts 只起草。')
     t = ('Telegram：GET /api/chats?source=telegram 列出我所有的会话（会话ID 形如 tg:u123）；GET /api/messages?chat=会话ID 取消息，'
          '应用会自己从 Telegram 现查，第一次默认只拉最近 200 条（&limit= 最多 500）；要更早的加 &days=N 补齐最近 N 天'
          '（消息多时一次补不完，再调一次接着补），找很早的某句话用 /api/search?q=…&source=telegram&live=1；&live=0 只看缓存。图片/文件/语音默认只有占位，'
@@ -318,8 +318,8 @@ media.available：full=原件在，thumb=只有缩略图/封面，null=微信没
 发送（懒猫版）：POST /api/send   {chat: 微信会话ID, text: 文本, note: 可选说明}（JSON）
     只有设置页「微信可发送白名单」里的会话能发送，由 brief 强制执行：
     不在可发送白名单：不排队、不发送、不会在微信里搜索或打开它，只放进草稿供我复制，返回 {"status":"draft_only", "error":"not_sendable", draft_id}。
-    在可发送白名单、不在「免确认直发」：放进草稿，返回 {"status":"pending_approval", draft_id}；我在网页上点两次「发送」后才进入发送队列。
-    同时在「免确认直发」里：直接进入发送队列，立即返回 {"status":"queued", job_id, position}。
+    在可发送白名单、「Agent 直发」关着（默认）：放进草稿，返回 {"status":"pending_approval", draft_id}；我在网页上点两次「发送」后才进入发送队列。
+    「Agent 直发」开着：直接进入发送队列，立即返回 {"status":"queued", job_id, position}。
     队列只有一个发送工位，一条一条发，条间隔几秒。最多 10 条待发，满了返回 429 busy（带 retry_after）；
     同一会话同样的文字在 10 分钟内重复提交返回 409 duplicate（带原来的 job_id），不会发两遍；和别的会话重名的不能代发（409 ambiguous_name）。
 GET /api/send_status/<job_id>   结果：status 是 queued（排队，带 position）/ sending（phase=gui 正在操作微信窗口，verifying 已点发送、正在核对）/
