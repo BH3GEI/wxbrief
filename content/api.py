@@ -259,7 +259,8 @@ def agent_line(base, key, which='all'):
     auth = f'地址 {base} ，每个请求加请求头 Authorization: Bearer {key} ；先 GET {base}/api/help?for={which} 看完整用法。'
     wx = ('微信：GET /api/chats?source=wechat 列会话，GET /api/messages?chat=会话ID&since=秒级时间戳 取消息，'
           'GET /api/search?q=关键词 搜索，GET /api/contacts?source=wechat 查通讯录（含没聊过的人），消息里有 media.url 的用 GET /api/media/消息ID 下载图片/视频/文件/语音原件（同名文件发过多次时按消息时间取对应那份；取不准时响应头带 X-Brief-Warning: same-name-file-uncertain，请提醒我核对版本）。'
-          '要回复时：POST /api/send，JSON {chat: 会话ID, text: 文本}。微信只能发给我在设置页勾选的「可发送白名单」里的会话，其余会话只生成草稿供我复制、绝不发送；名单内默认进草稿，等我在页面上点两次「发送」，我在名单里打开了「Agent 直发」的直接进发送队列。返回 job_id 的用 GET /api/send_status/job_id 查结果（sent 才算发出）。也可以 POST /api/drafts 只起草。')
+          '要回复时：POST /api/send，JSON {chat: 会话ID, text: 文本}。微信只能发给我在设置页勾选的「可发送白名单」里的会话，其余会话只生成草稿供我复制、绝不发送；名单内默认进草稿，等我在页面上点两次「发送」，我在名单里打开了「Agent 直发」的直接进发送队列。返回 job_id 的用 GET /api/send_status/job_id 查结果（sent 才算发出）。也可以 POST /api/drafts 只起草。'
+          '发文件/图片（不限大小，只能发给打开了「Agent 直发」的会话）：curl -F chat=会话ID -F file=@路径 /api/send_file（multipart 流式上传），同样返回 job_id。')
     t = ('Telegram：GET /api/chats?source=telegram 列出我所有的会话（会话ID 形如 tg:u123）；GET /api/messages?chat=会话ID 取消息，'
          '应用会自己从 Telegram 现查，第一次默认只拉最近 200 条（&limit= 最多 500）；要更早的加 &days=N 补齐最近 N 天'
          '（消息多时一次补不完，再调一次接着补），找很早的某句话用 /api/search?q=…&source=telegram&live=1；&live=0 只看缓存。图片/文件/语音默认只有占位，'
@@ -326,7 +327,19 @@ GET /api/send_status/<job_id>   结果：status 是 queued（排队，带 positi
     sent（已在微信库里找到这条，带 msg_id）/ uncertain（点了发送但没在库里找到，不会自动重发，请我去微信看）/ failed（点发送前就停了，没有发出，error 和 note 说明原因）。
 GET /api/send_status   最近 20 条发送记录。
     发送方式：在云微信窗口里打开会话，用文字识别核对聊天标题和目标名完全一致、输入框为空，才粘贴，再核对并点击微信右下角的绿色「发送」按钮（从不按回车）；之后在微信数据库里确认（发送者是我、时间在点击之后、文字一致）。
-    不要轮询太勤：每 2 秒查一次就够，一条通常 5 到 15 秒出结果。最多 2000 字，只发文字。
+    不要轮询太勤：每 2 秒查一次就够，一条通常 5 到 15 秒出结果。文字最多 2000 字；文件和图片见下。
+发文件/图片（懒猫版）：POST /api/send_file，只能发给可发送白名单里打开了「Agent 直发」的会话（文件没有草稿：
+    不在白名单返回 403 not_sendable，在白名单但「Agent 直发」关着返回 403 needs_direct，都不保存文件）。不限文件大小，三种传法：
+    1. multipart 流式上传（推荐，大文件也不占内存）：
+       curl -H "Authorization: Bearer <key>" -F chat=会话ID -F file=@/路径/报告.pdf {base}/api/send_file
+       可以带多个 -F file=@…，每个文件一个任务（返回第一个任务，jobs 里是全部）。chat 写在文件前面（或写在网址 ?chat= 里），不能发时立即拒绝、不读文件。
+    2. 原始上传：curl -H "Authorization: Bearer <key>" -H "Content-Type: application/octet-stream" --data-binary @/路径/图.png "{base}/api/send_file?chat=会话ID&name=图.png"
+       （name 里有中文或空格要 URL 编码；也可以用请求头 X-Chat、X-File-Name，值 URL 编码）
+    3. 小文件也可以照旧用 JSON {chat, name, data: base64}（请求体最大约 70MB）。
+    返回和 /api/send 一样：{"status":"queued", job_id, position, kind:"file", file_name, file_size}，用 GET /api/send_status/<job_id> 查结果。
+    文件名按 name（或上传的文件名）去掉路径和不合法字符后使用；图片（.jpg .png .webp .gif 等）在微信里显示为原图，其他按文件发。
+    微信把文件发出去后才算 sent（在微信库里找到「[文件] 文件名」或图片消息）；大文件按体积放宽核对时间，超时报 uncertain，不会重发。
+    同一个文件（内容相同）10 分钟内重复发给同一个会话返回 409 duplicate。text（说明文字）对微信文件不生效。
 建议回复：也可以只起草，我在网页上复制、发送或忽略。
 POST /api/drafts   {chat: 会话ID, body: 回复文本, note: 可选说明}（JSON）
 GET /api/drafts[?chat=]    未忽略的草稿。      DELETE /api/drafts/<id>   忽略一条。
@@ -353,6 +366,7 @@ GET /api/messages?chat=tg:...&limit=200[&days=N]
     chat 是别的 Telegram 会话：不会发出，放进草稿，返回 {"status":"pending_approval", draft_id}；我在页面上点两次确认后才会发送。
     微信会话：见【微信】的「发送」（草稿或发送队列）。
 发文件：POST /api/send_file  {chat: "tg:me" 或白名单里的会话ID, name: "图.png", data: "<base64>", text: "可选说明"}（JSON）
+    也可以用 multipart（curl -F chat=tg:me -F file=@图.png -F text=说明）或原始上传（见【微信】的「发文件」），Telegram 同样最大 50MB。
     用我的账号直接发出，返回 {"status":"sent", message_id, ts, kind}。最大 50MB；text 是说明文字（最多 1024 字）。
     按 name 的扩展名决定显示方式：.jpg/.jpeg/.png/.webp（10MB 以内）按图片显示（kind=photo）；.mp4/.m4v 按视频显示，可直接播放（kind=video）；其他按文件发（kind=file）。
     只能发给 tg:me 和白名单里的会话；别的会话返回 unknown_chat（文件没有草稿，要发给别人请让我自己发）。
@@ -401,7 +415,7 @@ def help_text(base, which='all'):
     title = {'wechat': '微信聊天记录（发送需确认）', 'telegram': 'Telegram（读取 + 受限发送）', 'all': '微信和 Telegram'}[which]
     t = HELP_HEAD.format(title=title, safety=SAFETY, base=base) + HELP_COMMON
     if which in ('wechat', 'all'):
-        t += HELP_WECHAT
+        t += HELP_WECHAT.replace('{base}', base)
     if which in ('telegram', 'all'):
         t += HELP_TG.replace('{base}', base)
     return t
@@ -494,6 +508,39 @@ def wx_can_send():
 def wx_enqueue(chat, text, via, draft_id=None):
     """Queue a WeChat message. The chat's display name is what the sender checks the open chat's title against,
     so a name shared by another chat (after OCR-style normalisation) is refused."""
+    name, floor = _wx_target(chat)
+    job = sendq.enqueue(chat, name, text, via, draft_id, floor)
+    ctx.log('wxsend: queued', job['job_id'], via, chat)
+    return {**job, 'message': f'已进入微信发送队列（第 {job.get("position") or 1} 位）。用 GET /api/send_status/{job["job_id"]} 查结果。'}
+
+
+def wx_enqueue_file(chat, f, via):
+    """Queue a staged file (upload.py: {name, path, size, sha}) for a WeChat chat. Same checks as wx_enqueue."""
+    name, floor = _wx_target(chat)
+    job = sendq.enqueue_file(chat, name, f['path'], f['name'], f['size'], f['sha'], via, floor)
+    ctx.log('wxsend: queued file', job['job_id'], via, chat, f['size'], 'bytes')
+    return {**job, 'message': f'文件已进入微信发送队列（第 {job.get("position") or 1} 位）。用 GET /api/send_status/{job["job_id"]} 查结果。'}
+
+
+def wx_file_check(chat, agent=True):
+    """May a file go to this WeChat chat (before any byte of it is read)? Raises sendq.QueueError / tg.TGError.
+    Agents: only chats with 「Agent 直发」 on (files have no draft step). The page: any chat in the sendable list."""
+    if not wx_can_send():
+        raise tg.TGError('wechat_send_unsupported', '这台机器上的微信不能代发（只有懒猫版支持）')
+    if not sendq.may_send(chat):
+        raise sendq.QueueError('not_sendable', sendq.NOT_SENDABLE + '。文件不进草稿，没有保存。', 403)
+    if agent and chat not in sendq.allowed():
+        raise sendq.QueueError('needs_direct', '这个微信会话在可发送白名单里，但没有打开「Agent 直发」：agent 发文件只能发给打开了'
+                                               '「Agent 直发」的会话（文件没有草稿，不会保存）。请用户在设置页打开，或让用户自己在网页上发。', 403)
+    c = db()
+    try:
+        if not c.execute('select 1 from chats where chat=?', (chat,)).fetchone():
+            raise sendq.QueueError('unknown_chat', f'没有这个微信会话：{chat[:60]}', 404)
+    finally:
+        c.close()
+
+
+def _wx_target(chat):
     from wxsend import norm_name
     if not sendq.may_send(chat):
         raise sendq.QueueError('not_sendable', sendq.NOT_SENDABLE, 403)
@@ -515,9 +562,24 @@ def wx_enqueue(chat, text, via, draft_id=None):
         floor = c.execute('select coalesce(max(id), 0) from msgs').fetchone()[0]
     finally:
         c.close()
-    job = sendq.enqueue(chat, name, text, via, draft_id, floor)
-    ctx.log('wxsend: queued', job['job_id'], via, chat)
-    return {**job, 'message': f'已进入微信发送队列（第 {job.get("position") or 1} 位）。用 GET /api/send_status/{job["job_id"]} 查结果。'}
+    return name, floor
+
+
+def wx_expected(r):
+    """(type, text) pairs a sent job may show up as in brief's copy of WeChat's database."""
+    if not sendq.is_file(r):
+        return None
+    import upload
+    name = r['file_name'] or ''
+    want = [(49, f'[文件] {name}')]             # files (also appmsg 74 while the upload runs: same label)
+    k = upload.kind_of(name)
+    if k == 'image':
+        want.append((3, '[图片]'))              # pictures: an image bubble; a .gif may become a sticker
+        if name.lower().endswith('.gif'):
+            want.append((47, '[表情]'))
+    elif k == 'video':
+        want.append((43, '[视频]'))
+    return want
 
 
 def wx_find_sent(r):
@@ -530,10 +592,16 @@ def wx_find_sent(r):
             taken = {x[0] for x in q.execute('select msg_id from send_queue where msg_id is not null and id != ?', (r['id'],))}
         finally:
             q.close()
-        rows = c.execute("select id, text from msgs where chat=? and sender='我' and id>? and ts>=? order by id",
+        rows = c.execute("select id, type, text from msgs where chat=? and sender='我' and id>? and ts>=? order by id",
                          (r['chat'], r['id_floor'] or 0, (r['ts_before'] or 0) - 2)).fetchall()
+        want = wx_expected(r)
         for m in rows:
-            if m['id'] not in taken and sendq._norm(m['text']) == r['text']:
+            if m['id'] in taken:
+                continue
+            if want is None:
+                if sendq._norm(m['text']) == r['text']:
+                    return m['id']
+            elif (m['type'], (m['text'] or '').strip()) in want:
                 return m['id']
         return None
     finally:
@@ -544,16 +612,22 @@ def wx_verify_loop():
     """While a job waits for confirmation, read WeChat's database every second (the ingest loop is woken up)."""
     from ctx import INGEST_NOW
     import os, time as _t
-    last_late = 0
+    last_late = last_sweep = 0
     while True:
         try:
+            if _t.time() - last_sweep > 60:
+                last_sweep = _t.time()
+                import upload
+                n = upload.sweep()
+                if n:
+                    ctx.log('wxsend: removed', n, 'staged upload(s) no longer needed')
             if os.path.exists(sendq.PATH):
                 now = _t.time()
                 c = sendq.conn()
                 try:
                     verifying = c.execute("select count(*) from send_queue where state='sending' and phase='verifying'").fetchone()[0]
                     late = c.execute("select count(*) from send_queue where state='uncertain' and submitted>?",
-                                     (now - sendq.LATE_SECS,)).fetchone()[0]
+                                     (now - max(sendq.LATE_SECS, 3 * sendq.FILE_VERIFY_MAX),)).fetchone()[0]
                 finally:
                     c.close()
                 if verifying or (late and now - last_late > 10):

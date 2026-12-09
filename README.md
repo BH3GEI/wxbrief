@@ -33,6 +33,7 @@ GET  /api/contacts?q=&source=&kind=&type=
 GET  /api/media/<消息id>[?thumb=1][&format=silk]
 POST /api/send     {"chat", "text", "note"}    # 收藏夹、自己领的 bot、白名单里的会话直接发出；其他 Telegram 会话进草稿
 POST /api/send_file {"chat", "name", "data", "text"}  # base64 文件：自己的话题（20MB）或收藏夹/白名单会话（用户账号，50MB；图片显示为图，mp4 可直接播放）
+                    # 也可 multipart（curl -F chat=… -F file=@路径）或原始上传（octet-stream + ?chat=&name=）；微信「Agent 直发」会话不限大小
 POST /api/drafts   {"chat", "body", "note"}    # 建议回复（微信用这个，由本人复制）
 GET  /api/drafts[?chat=]      DELETE /api/drafts/<id>
 GET  /api/bots     POST /api/bots {"purpose"}     POST /api/bots/release {"chat"}
@@ -65,6 +66,13 @@ GET  /api/status   GET /api/help
   草稿在别处被改过时拒绝（409），不会发出没看过的内容。
 - 会话页底部有输入框，本人可直接发消息：Telegram 会话立即发出（BotFather 和 agent 话题除外）；微信会话直接进入发送队列，同样核对会话标题、回查底库，页面上实时显示排队中 / 发送中 / 已发出 / 不确定 / 未发出。每个表单只提交一次（连点、刷新重发都只算一次）。
 - 结果：`GET /api/send_status/<job_id>`（queued / sending / sent / uncertain / failed），网页微信页的「微信发送」列出最近记录。
+- **文件和图片（0.9.47，不限大小）**：会话页输入条左侧的 📎 选择文件或相册照片，选完即上传并进入同一个队列（可多选，每个文件一个任务）；
+  agent 用 `POST /api/send_file`（multipart 或原始上传流式写盘，小文件也可照旧 JSON + base64），只能发给打开了「Agent 直发」的会话，
+  其余返回 403（`not_sendable` / `needs_direct`），在读取文件之前就拒绝，文件没有草稿。上传直接写到 `VAR/sendfiles/<目录>/<文件名>`
+  （文件名去掉路径、控制字符和 `<>:"|?*`，不会跑出目录），发送时 capture 服务把它复制到云微信容器的 `/tmp/wxbrief_send/<任务号>/<文件名>`，
+  以 `text/uri-list`（`file://` 地址）放进剪贴板，粘贴后核对输入框里出现了附件、标题仍一致，再点绿色「发送」按钮，其余检查和文字完全相同。
+  确认：普通文件在库里找「[文件] 文件名」（type 49），图片找图片消息（type 3；gif 也可能是表情，视频是 type 43）；核对时间按体积放宽（30 秒起，每 2 MB 加 1 秒，最多 10 分钟）。
+  同一个文件（内容相同）10 分钟内重复发给同一会话返回 409。云微信容器里的副本在任务结束且宽限期过后清理（发出后 10 分钟起、按体积延长，未发出的立即清），启动时也会清理遗留目录。
 - 权限：只有 capture 服务（本来就为取密钥而有 `pid: host` 与 ptrace 权限）能经 `/proc/<微信进程>/root/tmp/.X11-unix/X0` 连上云微信的显示，
   X 授权取自只读挂载的 `/wechat/.Xauthority`；它不读消息库，确认发送在 worker 里做。云微信本身不做任何改动。
 - 发送时会占用云微信的剪贴板，并短暂切换当前打开的会话；正在用云微信打字时，输入框不为空，任务会停下而不会混入。
@@ -177,6 +185,7 @@ python3 tests/locktest.py      # 慢操作期间不占用数据库写锁
 python3 tests/memscan_test.py  # 进程内存扫描（Windows/Linux 直接可跑）
 python3 tests/proxytest.py     # Bot API 代理轮换
 python3 tests/wxsend_test.py   # 微信发送：队列、模拟窗口上的逐步核对、库里确认
+python3 tests/wxfile_test.py   # 微信发文件/图片：文件名清洗、流式 multipart、复制与清理、库里确认、上传接口
 ```
 
 测试不会读取本机真实的微信或 Telegram 数据。

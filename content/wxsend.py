@@ -15,7 +15,7 @@ screenshot and the job stops before the final click when anything is off:
 
 A screenshot taken after the click is kept in VAR/sendshots until the worker confirms the message.
 """
-import os, re, subprocess, sys, tempfile, time, unicodedata
+import os, re, shutil, subprocess, sys, tempfile, time, unicodedata
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import sendq
@@ -23,6 +23,11 @@ import wxgui
 from wxgui import XError
 
 TESS_LANG = 'chi_sim+eng'
+
+# Files: the sender copies the job's file into the cloud WeChat's own container (its /tmp, reached through
+# /proc/<wechat pid>/root) and pastes it as a file:// URI. The copy stays until the job is over and WeChat had time
+# to upload it (sendq.file_keep_until), then sweep_wechat() removes it.
+WX_TMP = '/tmp/wxbrief_send'
 
 
 class Abort(Exception):
@@ -334,10 +339,81 @@ def _desc(w):
     return f'{name} {ww}x{hh} @({x},{y}) id={win}'
 
 
+# ---------------- files: into WeChat's container and out again ----------------
+def wechat_root(pid=None):
+    pid = pid or wxgui.wechat_pid()
+    if not pid:
+        raise Abort('no_window', '云微信没有运行，没有发送')
+    return f'/proc/{pid}/root'
+
+
+def stage_file(job, root=None):
+    """Copy the job's file to <WeChat's /tmp>/wxbrief_send/<job id>/<name>: directories 0777, the file 0644. Returns
+    the path as WeChat sees it. Raises Abort (nothing was sent) when the file is missing or the copy is incomplete."""
+    src, name = job.get('file_path'), job.get('file_name') or ''
+    if not src or not os.path.isfile(src):
+        raise Abort('no_file', '要发的文件不见了（暂存文件已被清理？），没有发送')
+    if not name or '/' in name or name in ('.', '..'):
+        raise Abort('bad_name', '文件名不合法，没有发送')
+    root = root or wechat_root()
+    top = root + WX_TMP
+    d = f'{top}/{int(job["id"])}'
+    try:
+        os.makedirs(d, exist_ok=True)
+        for x in (top, d):
+            os.chmod(x, 0o777)
+        dst = f'{d}/{name}'
+        if os.path.lexists(dst):
+            os.remove(dst)
+        try:
+            os.link(src, dst)                 # same filesystem: no copy
+        except OSError:
+            with open(src, 'rb') as fi, open(dst, 'xb') as fo:
+                shutil.copyfileobj(fi, fo, 1 << 20)
+        os.chmod(dst, 0o644)
+        want = job.get('file_size')
+        if want is not None and os.path.getsize(dst) != int(want):
+            raise OSError(f'copied {os.path.getsize(dst)} of {want} bytes')
+    except OSError as e:
+        shutil.rmtree(d, ignore_errors=True)
+        raise Abort('file_copy', f'没能把文件放进云微信（{e}），没有发送')
+    return f'{WX_TMP}/{int(job["id"])}/{name}'
+
+
+def sweep_wechat(root=None, now=None, job_row=None, log=print):
+    """Remove copies in WeChat's /tmp/wxbrief_send whose job is over and past its grace period (or unknown).
+    Returns how many directories were removed."""
+    now = now or time.time()
+    job_row = job_row or sendq.job_row
+    try:
+        root = root or wechat_root()
+    except Abort:
+        return 0
+    top = root + WX_TMP
+    try:
+        names = os.listdir(top)
+    except OSError:
+        return 0
+    n = 0
+    for x in names:
+        d = f'{top}/{x}'
+        r = job_row(int(x)) if x.isdigit() else None
+        if r is not None:
+            until = sendq.file_keep_until(r)
+            if until is None or until > now:
+                continue
+        shutil.rmtree(d, ignore_errors=True)
+        n += 1
+    if n:
+        log('sender: removed', n, 'sent file copies from the WeChat container')
+    return n
+
+
 # ---------------- one job ----------------
 class Sender:
-    def __init__(self, gui, ocr=tesseract, sleep=None, log=print, shots=None, may_send=None):
+    def __init__(self, gui, ocr=tesseract, sleep=None, log=print, shots=None, may_send=None, stage=None):
         self.g, self.ocr, self.log = gui, ocr, log
+        self.stage = stage or stage_file
         self.may_send = may_send or sendq.may_send
         self.sleep = sleep or (lambda s: gui.pump(s))
         self.shots = shots or sendq.SHOTS
@@ -595,6 +671,11 @@ class Sender:
             self.log('sender: refused, not in the sendable list:', job.get('chat'))
             raise Abort('not_sendable', '已拒绝：' + sendq.NOT_SENDABLE + '，没有发送')
         want = norm_name(name)
+        is_file = job.get('kind') == 'file'
+        wx_path = None
+        if is_file and not dry:
+            wx_path = self.stage(job)           # before the window is touched: a failed copy changes nothing
+            self.log('sender: file staged for WeChat:', wx_path)
         win = self._win()
         img, lay = self.open_chat(win, name)
         if has_ink(img, lay.input_box, lay.chat_bg):
@@ -607,15 +688,22 @@ class Sender:
             return ('checked', None, f'已打开「{name}」并核对标题，输入框为空（演练，没有输入和发送）', None)
         self._click(win, lay.input_click)
         self.sleep(0.3)
-        self.g.set_clipboard(text)
+        if is_file:
+            self.g.set_clipboard_files([wx_path])
+        else:
+            self.g.set_clipboard(text)
         self.g.key('ctrl', 'v')
         try:
+            if is_file:
+                self.sleep(1.0)                 # WeChat reads the file to draw the card / thumbnail
             centre, lay = self._before_click(win, want, name)
         except Abort as e:
             # the box was empty before our paste: whatever is in it now is our text. Take it out again so it does not
             # stay as a draft for the next job to clean up.
             if e.code != 'paste_failed':
                 e.note = self._note_undo(e.note, self._undo_paste(win, want))
+            if is_file:
+                e.note = e.note.replace('文字', '文件')
             raise
         except Exception:
             self._undo_paste(win, want)
@@ -628,9 +716,12 @@ class Sender:
         note = None
         try:
             img = self.g.image(win)
+            if is_file and has_ink(img, lay.input_box, lay.chat_bg):
+                self.sleep(1.5)                 # a big attachment can take a moment to leave the box
+                img = self.g.image(win)
             shot = self.save_shot(img, job['id'])
             if has_ink(img, lay.input_box, lay.chat_bg):
-                note = '点「发送」后输入框没有清空，可能没有发出（文字仍在输入框里）'
+                note = '点「发送」后输入框没有清空，可能没有发出（' + ('文件' if is_file else '文字') + '仍在输入框里）'
         except Exception as e:
             shot = None
             note = f'点「发送」后截图失败：{e}'
@@ -648,8 +739,12 @@ def loop(log, connect, paused=lambda: False, stop=lambda: False):
             sendq.fail(j['id'], 'restarted', '发送进程中途重启，点「发送」前就停了，没有发送')
         else:
             sendq.mark_uncertain(j['id'], '发送进程在点「发送」时重启，不确定是否发出；不会重发')
+    last_sweep = 0
     while not stop():
         try:
+            if time.time() - last_sweep > 60:      # copies left in WeChat's container (also those of a previous run)
+                last_sweep = time.time()
+                sweep_wechat(log=log)
             _one(log, connect, paused)
         except Exception as e:               # never let the sender thread die (a locked database, a full disk...)
             log('sender: loop error', repr(e))
@@ -699,8 +794,12 @@ def _one(log, connect, paused):
     finally:
         if g:
             g.close()
+        if job.get('kind') == 'file' and job.get('file_path'):
+            # the staging copy in VAR is not needed any more (WeChat's container has its own copy, or the job ended)
+            import upload
+            upload.remove_dir(os.path.dirname(job['file_path']))
     # wait for the verdict (or the verify window) before the next job, then cool down
-    end = time.time() + sendq.VERIFY_SECS + 5
+    end = time.time() + sendq.verify_secs(job) + 5
     while time.time() < end:
         r = sendq.get(job['id'])
         if not r or r['status'] != 'sending':

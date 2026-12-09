@@ -82,11 +82,20 @@ def sendq_html(chat=None):
         close = (f'<form class="inline" method="post" action="/wx/sendq/dismiss" style="float:right">'
                  f'<input type="hidden" name="id" value="{j["job_id"]}"><button type="submit" title="不再显示这条">关闭</button></form>'
                  ) if j['status'] in sendq.FINAL else ''
+        what = (f'<div class="fname">📎 {html.escape(j["file_name"] or "")} <span class="sub">{fsize(j.get("file_size") or 0)}</span></div>'
+                if j.get('kind') == 'file' else '')
         out.append(f'<div class="draft">{close}<div class="sub">给 {html.escape(j["chat_name"] or j["chat"])} · {fmt(j["created"])} · '
-                   f'{VIA_TEXT.get(j["via"], "你确认的")}</div>'
+                   f'{VIA_TEXT.get(j["via"], "你确认的")}</div>' + what +
                    f'<div><b{cls}>{st}</b>{shot}</div>'
                    + (f'<div class="sub">{html.escape(j["note"])}</div>' if j.get('note') else '') + '</div>')
     return ''.join(out) + ('</details>' if folded else '</div>')
+
+def fsize(n):
+    for unit in ('B', 'KB', 'MB', 'GB'):
+        if n < 1024 or unit == 'GB':
+            return f'{n:.0f} {unit}' if unit == 'B' else f'{n:.1f} {unit}'
+        n /= 1024
+
 
 def can_compose(cid):
     """Chats the compose box is shown on: WeChat chats when this machine can send, Telegram chats the user has
@@ -125,9 +134,18 @@ def compose_html(cid, name):
         return ''
     e = html.escape
     how = '立即发出' if tg.is_tg(cid) else '进入微信发送队列，核对会话标题后发出'
-    return (f'<form class="compose" method="post" action="/chat/send" onsubmit="return wxbCompose(this)" title="{how}">'
+    # WeChat: a 📎 that picks files or photos (phones offer the photo library). Its own form, placed first so c and n
+    # reach the server before the files (the server checks them before it reads a byte of a file).
+    clip, fform = '', ''
+    if not tg.is_tg(cid):
+        fform = (f'<form id="wxfile" class="wxfile" method="post" action="/chat/send_file" enctype="multipart/form-data">'
+                 f'<input type="hidden" name="c" value="{e(cid, quote=True)}"><input type="hidden" name="n" value="{secrets.token_hex(8)}"></form>')
+        clip = (f'<label class="clip" title="发文件或图片给 {e(name, quote=True)}（进入微信发送队列）">'
+                f'<input type="file" name="f" form="wxfile" multiple onchange="wxbFile(this)" aria-label="发文件或图片给 {e(name, quote=True)}">'
+                '<span aria-hidden="true">📎</span></label>')
+    return (fform + f'<form class="compose" method="post" action="/chat/send" onsubmit="return wxbCompose(this)" title="{how}">'
             f'<input type="hidden" name="c" value="{e(cid, quote=True)}"><input type="hidden" name="n" value="{secrets.token_hex(8)}">'
-            f'<textarea name="text" rows="1" maxlength="{4096 if tg.is_tg(cid) else sendq.MAX_TEXT}" placeholder="发给 {e(name, quote=True)}"'
+            + clip + f'<textarea name="text" rows="1" maxlength="{4096 if tg.is_tg(cid) else sendq.MAX_TEXT}" placeholder="发给 {e(name, quote=True)}"'
             f' aria-label="发给 {e(name, quote=True)}（{how}）" required></textarea>'
             f'<button class="pri">发送</button></form>'
             + COMPOSE_JS)

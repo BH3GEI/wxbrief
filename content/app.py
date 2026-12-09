@@ -9,8 +9,9 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'vendor'))
 import base64
-import runenv, ctx, wxdb, media, apikeys, keys as keymod, tg, tgbot, proxyctl, sendq
-from api import BOTFATHER, api, api_send, wx_enqueue, wx_verify_loop, draft_create, draft_dismiss, draft_edit, draft_get, draft_version, draft_list, help_text, tg_reply, wait_new
+import runenv, ctx, wxdb, media, apikeys, keys as keymod, tg, tgbot, proxyctl, sendq, upload
+from urllib.parse import unquote
+from api import BOTFATHER, api, api_send, wx_enqueue, wx_enqueue_file, wx_file_check, wx_verify_loop, draft_create, draft_dismiss, draft_edit, draft_get, draft_version, draft_list, help_text, tg_reply, wait_new
 from ctx import STATE, VAR, WECHAT, db, init_store, log
 from pages import base_url, can_compose, chat, do_refresh, nonce_fresh, nonce_release, sendq_html, home, keys_page, older_page, page, ping_version, settings_page, sync_part, tg_home, tgsearch_page
 from wechat import VOICES, account_dir, ingest_loop
@@ -73,6 +74,228 @@ def make_handler(K):
                 return None, self.send(json.dumps({'error': str(e)}), e.code, 'application/json')
             except Exception as e:
                 return None, self.send(json.dumps({'error': f'invalid json: {e}'}), 400, 'application/json')
+        def content_length(self):
+            """Content-Length of a streamed upload (required: chunked bodies are refused). Raises BodyError."""
+            if 'chunked' in (self.headers.get('Transfer-Encoding') or '').lower():
+                self.close_connection = True
+                raise BodyError(411, 'Content-Length required (chunked bodies are not supported)')
+            try:
+                n = int(self.headers.get('Content-Length') or '')
+            except ValueError:
+                n = -1
+            if n < 0:
+                self.close_connection = True
+                raise BodyError(411 if not self.headers.get('Content-Length') else 400, 'Content-Length required')
+            return n
+        def drop_body(self, left):
+            """Answering before the body was read: read and drop it (up to DRAIN_MAX) so the client sees the answer,
+            and close the connection afterwards."""
+            self.close_connection = True
+            left = left if 0 <= left <= DRAIN_MAX else 0
+            while left > 0:
+                got = self.rfile.read(min(left, 1 << 16))
+                if not got:
+                    break
+                left -= len(got)
+        def upload_files(self, n, ctype, on_field):
+            """Stream a multipart body to disk, each file in a staging directory of its own: (fields, files).
+            Raises upload.UploadError (the directories are gone again then)."""
+            if not upload.free_ok(n):
+                raise upload.UploadError('no_space', f'磁盘空间不够放下这个文件（{n} 字节）', 507)
+            mp = upload.Multipart(self.rfile, n, ctype, on_field)
+            try:
+                mp.parse()
+            finally:
+                self.left_over = mp.left
+            return mp.fields, mp.files
+        @staticmethod
+        def unstage(files):
+            for fi in files:
+                upload.remove_dir(os.path.dirname(fi['path']))
+        def api_send_file(self, key, u):
+            """POST /api/send_file. Three ways in:
+              JSON {chat, name, data: base64, text}                       (as before; Telegram, and small files)
+              multipart/form-data: fields chat, text, one or more file parts (curl -F chat=… -F file=@path)
+              raw body (Content-Type: application/octet-stream): ?chat=…&name=…&text=… or X-Chat / X-File-Name headers
+            The last two stream to disk (no size limit for WeChat). WeChat chats: only those with 「Agent 直发」 on."""
+            q = parse_qs(u.query)
+            g = lambda k, h: (q.get(k, [''])[0] or unquote(self.headers.get(h) or '')).strip()
+            ct = self.headers.get('Content-Type') or ''
+            low = ct.lower()
+            mode = 'multipart' if low.startswith('multipart/form-data') else \
+                   'raw' if low.startswith('application/octet-stream') or (g('name', 'X-File-Name') and not low.startswith('application/json')) else 'json'
+            if mode == 'json':
+                f, err = self.json_body(u.path)
+                if f is None:
+                    return err
+                to = (f.get('chat') or '').strip()
+                if to and not tg.is_tg(to) and not tgbot.is_bot(to):
+                    wx_file_check(to)
+                    try:
+                        raw = base64.b64decode(f.get('data') or '', validate=True)
+                    except Exception:
+                        raise tg.TGError('bad_file', 'data 要是 base64')
+                    d = upload.new_dir()
+                    try:
+                        p = os.path.join(d, upload.safe_name(f.get('name') or 'file'))
+                        size, sha = upload.save_bytes(raw, p)
+                        return self.send_json(wx_enqueue_file(to, {'name': os.path.basename(p), 'path': p, 'size': size, 'sha': sha}, 'allowlist'))
+                    except BaseException:
+                        upload.remove_dir(d)
+                        raise
+                return self.send_json(self.tg_send_file(key, to, f.get('name', ''), f.get('data'), f.get('text', '')))
+            n = self.content_length()
+            self.left_over = n
+            to = g('chat', 'X-Chat')
+            def check(chat):
+                if not chat:
+                    raise tg.TGError('missing_chat', '缺少 chat（发到哪个会话）')
+                if tg.is_tg(chat) or tgbot.is_bot(chat):
+                    self.tg_file_ok(key, chat)
+                else:
+                    wx_file_check(chat)
+            try:
+                if to:
+                    check(to)                       # refused before a byte of the file is read
+                if mode == 'raw':
+                    if not to:
+                        raise tg.TGError('missing_chat', '原始上传要在网址里带 ?chat=会话ID&name=文件名（或请求头 X-Chat / X-File-Name）')
+                    if not upload.free_ok(n):
+                        raise upload.UploadError('no_space', f'磁盘空间不够放下这个文件（{n} 字节）', 507)
+                    d = upload.new_dir()
+                    sst = {'left': n}
+                    try:
+                        p = os.path.join(d, upload.safe_name(g('name', 'X-File-Name') or 'file'))
+                        size, sha = upload.save_stream(self.rfile, n, p, sst)
+                        files, text = [{'name': os.path.basename(p), 'path': p, 'size': size, 'sha': sha}], g('text', 'X-Text')
+                    except BaseException:
+                        upload.remove_dir(d)
+                        raise
+                    finally:
+                        self.left_over = sst['left']
+                else:
+                    def on_field(k, v):
+                        if k == 'chat' and not to:
+                            check(v.strip())
+                    fields, files = self.upload_files(n, ct, on_field)
+                    to = to or (fields.get('chat') or '').strip()
+                    text = q.get('text', [''])[0] or fields.get('text', '')
+                    try:
+                        check(to)
+                        if not files:
+                            raise upload.UploadError('no_file', '没有收到文件（multipart 里要有带 filename 的文件字段）')
+                    except BaseException:
+                        self.unstage(files)
+                        raise
+            except BaseException:
+                self.drop_body(self.left_over)
+                raise
+            jobs, errs = [], []
+            try:
+                if tg.is_tg(to) or tgbot.is_bot(to):
+                    if len(files) != 1:
+                        raise tg.TGError('one_file', 'Telegram 一次只发一个文件')
+                    if files[0]['size'] > SEND_FILE_MAX:
+                        raise tg.TGError('too_long', '发到 Telegram 的文件最大 50MB')
+                    with open(files[0]['path'], 'rb') as fh:
+                        raw = fh.read()
+                    return self.send_json(self.tg_send_file(key, to, files[0]['name'], raw, text, decoded=True))
+                for fi in files:
+                    try:
+                        jobs.append(wx_enqueue_file(to, fi, 'allowlist'))
+                        fi['queued'] = True
+                    except sendq.QueueError as e:
+                        errs.append({'file_name': fi['name'], **e.as_json()})
+                        if len(files) == 1:
+                            raise
+                if not jobs:
+                    raise sendq.QueueError(errs[0]['error'], errs[0]['message'], 409)
+                res = dict(jobs[0])
+                if len(files) > 1:
+                    res['jobs'] = jobs
+                    if errs:
+                        res['errors'] = errs
+                return self.send_json(res)
+            finally:
+                self.unstage([fi for fi in files if not fi.get('queued')])
+        def tg_file_ok(self, key, to):
+            bot = bool(ctx.BOTS and tgbot.is_bot(to))
+            if not bot and not (tg.is_tg(to) and to != BOTFATHER and (to == 'tg:me' or to in ctx.TGS.allowed())):
+                raise tg.TGError('unknown_chat', '只能发到你用 POST /api/bots 开的话题、收藏夹 tg:me、设置页直接发送白名单里的 Telegram 会话，'
+                                                 '或打开了「Agent 直发」的微信会话')
+            return bot
+        def tg_send_file(self, key, to, name, data, text, decoded=False):
+            bot = self.tg_file_ok(key, to)
+            if decoded:
+                raw = data
+            else:
+                try:
+                    raw = base64.b64decode(data or '', validate=True)
+                except Exception:
+                    raise tg.TGError('bad_file', 'data 要是 base64')
+            if bot:
+                return ctx.BOTS.send_file(key, to, name, raw, text)
+            return ctx.TGS.send_file(to, name, raw, text)
+        def send_json(self, res, code=200):
+            return self.send(json.dumps(res, ensure_ascii=False), code, 'application/json; charset=utf-8')
+        def page_send_file(self, u):
+            """POST /chat/send_file from the 📎 on a WeChat chat page (multipart: c, n, then the files). The user picked
+            the files, so no approval step; only chats in the sendable list. Streams to disk, no size limit."""
+            n = self.content_length()
+            self.left_over = n
+            st = {}
+            def fail(msg, code):
+                here = '/chat?c=' + quote(st.get('c', ''))
+                return self.send(page('没有发送', f'<p class="err">{html.escape(msg)}</p><p><a class="file" href="{html.escape(here, quote=True)}">← 回到会话</a></p>'), code)
+            class Again(Exception):
+                pass
+            def on_field(k, v):
+                if k == 'c':
+                    st['c'] = v
+                    if tg.is_tg(v) or not can_compose(v):
+                        raise upload.UploadError('not_sendable', '这个会话不能从网页发文件（只能发给「微信可发送白名单」里的微信会话）', 403)
+                    wx_file_check(v, agent=False)
+                elif k == 'n':
+                    if 'c' not in st:
+                        raise upload.UploadError('bad_form', '表单字段顺序不对')
+                    if not nonce_fresh(v):
+                        raise Again()
+                    st['n'] = v
+            try:
+                fields, files = self.upload_files(n, self.headers.get('Content-Type') or '', on_field)
+            except Again:
+                self.drop_body(self.left_over)
+                log('chat: file form posted again, ignored', st.get('c'))
+                return self.redirect('/chat?c=' + quote(st.get('c', '')) + '#sendq')
+            except (upload.UploadError, sendq.QueueError, tg.TGError) as e:
+                self.drop_body(self.left_over)
+                if st.get('n'):
+                    nonce_release(st['n'])
+                return fail(e.msg, getattr(e, 'status', 400))
+            cid = st.get('c', '')
+            ok = 0
+            try:
+                if not cid or not st.get('n'):
+                    return fail('表单不完整，没有发送', 400)
+                if not files:
+                    nonce_release(st['n'])
+                    return fail('没有选中文件', 400)
+                errs = []
+                for fi in files:
+                    try:
+                        job = wx_enqueue_file(cid, fi, 'page')
+                        fi['queued'] = True
+                        ok += 1
+                        log('wxsend: file picked on the page, job', job['job_id'])
+                    except sendq.QueueError as e:
+                        errs.append(f'{fi["name"]}：{e.msg}')
+                if errs:
+                    if not ok:
+                        nonce_release(st['n'])
+                    return fail('；'.join(errs) + ('（其余文件已进入发送队列）' if ok else ''), 409)
+                return self.redirect('/chat?c=' + quote(cid) + '#sendq')
+            finally:
+                self.unstage([fi for fi in files if not fi.get('queued')])
         def sec_headers(self):
             self.send_header('X-Content-Type-Options', 'nosniff')
             self.send_header('Content-Security-Policy', 'sandbox')
@@ -246,23 +469,17 @@ def make_handler(K):
                     key = ctx.APIKEYS.check(self.headers.get('Authorization', ''))
                     if not key:
                         return self.send('{"error":"unauthorized"}', 401, 'application/json')
+                    if u.path == '/api/send_file':
+                        try:
+                            return self.api_send_file(key, u)
+                        except BodyError as e:
+                            return self.send(json.dumps({'error': str(e)}), e.code, 'application/json')
+                        except upload.UploadError as e:
+                            return self.send_json(e.as_json(), e.status)
                     f, err = self.json_body(u.path)
                     if f is None:
                         return err
-                    if u.path == '/api/send_file':
-                        to = (f.get('chat') or '').strip()
-                        bot = bool(ctx.BOTS and tgbot.is_bot(to))
-                        if not bot and not (tg.is_tg(to) and to != BOTFATHER and (to == 'tg:me' or to in ctx.TGS.allowed())):
-                            raise tg.TGError('unknown_chat', '只能发到你用 POST /api/bots 开的话题、收藏夹 tg:me，或设置页直接发送白名单里的 Telegram 会话')
-                        try:
-                            raw = base64.b64decode(f.get('data') or '', validate=True)
-                        except Exception:
-                            raise tg.TGError('bad_file', 'data 要是 base64')
-                        if bot:
-                            res = ctx.BOTS.send_file(key, to, f.get('name', ''), raw, f.get('text', ''))
-                        else:
-                            res = ctx.TGS.send_file(to, f.get('name', ''), raw, f.get('text', ''))
-                    elif u.path == '/api/send':
+                    if u.path == '/api/send':
                         res = api_send(f.get('chat', ''), f.get('text', ''), f.get('note', ''), key, f.get('buttons'))
                     elif u.path in ('/api/edit', '/api/react'):
                         if not (ctx.BOTS and tgbot.is_bot(f.get('chat', ''))):
@@ -286,6 +503,16 @@ def make_handler(K):
                     return self.send(json.dumps(res, ensure_ascii=False), ctype='application/json; charset=utf-8')
                 # Key management is web-only (on Lazycat behind its login; on desktop only reachable
                 # because we bind to 127.0.0.1); /api/ is the public path and stays read-only.
+                if u.path == '/chat/send_file':
+                    origin = self.headers.get('Origin') or self.headers.get('Referer') or ''
+                    if origin and origin != 'null' and urlparse(origin).netloc != urlparse(base_url(self)).netloc:
+                        log('apikey: rejected POST from', origin[:80])
+                        self.drop_body(int(self.headers.get('Content-Length') or 0) if (self.headers.get('Content-Length') or '').isdigit() else 0)
+                        return self.send(page('出错了', '<p>请求来源不对，请从本页面操作。</p>'), 403)
+                    try:
+                        return self.page_send_file(u)
+                    except BodyError as e:
+                        return self.send(page('出错了', f'<p>{html.escape(str(e))}</p>'), e.code)
                 if u.path not in ('/keys/create', '/keys/revoke', '/keys/reset', '/drafts/dismiss', '/drafts/edit', '/capture/start', '/capture/cancel',
                                   '/tg/config', '/tg/login', '/tg/password', '/tg/logout', '/tg/send', '/refresh',
                                   '/bots/config', '/bots/setup', '/proxy/config', '/tg/allow', '/wx/send', '/wx/allow', '/chat/send',

@@ -6,11 +6,12 @@ The cloud WeChat runs in its own container (xpra, DISPLAY=:0). Its X socket is r
 comes from its home, which the app mounts read-only at /wechat/.Xauthority.
 """
 import glob, os, select, socket, struct, time, zlib
+from urllib.parse import quote
 
 XAUTH = os.environ.get('WX_XAUTH', '/wechat/.Xauthority')
 
 ATOMS = ('UTF8_STRING', 'STRING', 'TEXT', 'TARGETS', 'ATOM', 'CLIPBOARD', 'text/plain;charset=utf-8', 'text/plain',
-         'WM_CLASS', '_NET_WM_NAME', '_NET_ACTIVE_WINDOW')
+         'WM_CLASS', '_NET_WM_NAME', '_NET_ACTIVE_WINDOW', 'text/uri-list')
 
 # No Escape (it hides WeChat's main window to the tray) and no Return (messages go out by clicking 发送) on purpose.
 KS = {'ctrl': 0xffe3, 'backspace': 0xff08, 'a': 0x61, 'v': 0x76, 'f': 0x66}
@@ -18,6 +19,11 @@ KS = {'ctrl': 0xffe3, 'backspace': 0xff08, 'a': 0x61, 'v': 0x76, 'f': 0x66}
 
 class XError(Exception):
     pass
+
+
+def uri_list(paths):
+    """text/uri-list (RFC 2483): one file:// URI per line, CRLF-terminated, the path percent-encoded as UTF-8."""
+    return ''.join('file://' + quote(p, safe='/') + '\r\n' for p in paths).encode('ascii')
 
 
 def _pad(n):
@@ -107,6 +113,7 @@ class X:
         self.next_rid = 1
         self.events = []
         self.clip_text = None
+        self.clip_uris = None           # bytes of a text/uri-list when files are on the clipboard (then clip_text is None)
         self.clip_win = None
         self.atoms = {}
         self.replies = {}
@@ -164,7 +171,7 @@ class X:
         if r[0] & 0x7f == 30:       # SelectionRequest
             self._serve_selection(r)
         elif r[0] & 0x7f == 29:     # SelectionClear: someone else owns the clipboard now
-            self.clip_text = None
+            self.clip_text = self.clip_uris = None
         else:
             self.events.append(r)
 
@@ -370,12 +377,22 @@ class X:
     # ---- clipboard ----
     def set_clipboard(self, text):
         """Own CLIPBOARD and serve `text` to whoever pastes. Returns once the server confirms we own it."""
+        self.clip_uris = None
+        self._own(text.encode('utf-8'))
+
+    def set_clipboard_files(self, paths):
+        """Own CLIPBOARD and offer files as text/uri-list only (what a file manager's copy offers): WeChat pastes them
+        as attachments (a file card, or the picture for images). `paths` are as the WeChat process sees them."""
+        self.clip_uris = uri_list(paths)
+        self._own(None)
+
+    def _own(self, text):
         if not self.clip_win:
             self.clip_win = self.rid()
             # CreateWindow: InputOnly 1x1 child of root, no attributes
             self._send(1, struct.pack('<IIhhHHHHI', self.clip_win, self.root, -10, -10, 1, 1, 0, 2, 0) + struct.pack('<I', 0),
                        minor=0)
-        self.clip_text = text.encode('utf-8')
+        self.clip_text = text
         self._send(22, struct.pack('<III', self.clip_win, self.atom('CLIPBOARD'), 0))      # SetSelectionOwner
         r = self.req(23, struct.pack('<I', self.atom('CLIPBOARD')))                         # GetSelectionOwner
         if struct.unpack('<I', r[8:12])[0] != self.clip_win:
@@ -386,14 +403,23 @@ class X:
         if self.clip_win:
             self._send(22, struct.pack('<III', 0, self.atom('CLIPBOARD'), 0))
             self.sync()
-        self.clip_text = None
+        self.clip_text = self.clip_uris = None
 
     def _serve_selection(self, r):
         _t, owner, requestor, selection, target, prop = struct.unpack('<IIIIII', r[4:28])
         tm = struct.unpack('<I', r[4:8])[0]
         text_types = {self.atoms[n] for n in ('UTF8_STRING', 'STRING', 'TEXT', 'text/plain;charset=utf-8', 'text/plain')}
         ok = False
-        if self.clip_text is not None and selection == self.atom('CLIPBOARD'):
+        if self.clip_uris is not None and selection == self.atom('CLIPBOARD'):
+            prop = prop or target
+            if target == self.atom('TARGETS'):
+                tl = [self.atom('TARGETS'), self.atom('text/uri-list')]
+                self._change_prop(requestor, prop, self.atom('ATOM'), 32, struct.pack(f'<{len(tl)}I', *tl), len(tl))
+                ok = True
+            elif target == self.atom('text/uri-list'):
+                self._change_prop(requestor, prop, target, 8, self.clip_uris, len(self.clip_uris))
+                ok = True
+        elif self.clip_text is not None and selection == self.atom('CLIPBOARD'):
             prop = prop or target
             if target == self.atom('TARGETS'):
                 tl = [self.atom('TARGETS'), self.atom('UTF8_STRING'), self.atom('text/plain;charset=utf-8'), self.atom('STRING')]

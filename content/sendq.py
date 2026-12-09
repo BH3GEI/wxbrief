@@ -20,6 +20,7 @@ PATH = VAR + '/sendq.db'
 CFG = VAR + '/wxsend.json'
 ALIVE = VAR + '/sender.alive'
 SHOTS = VAR + '/sendshots'
+STAGE = VAR + '/sendfiles'      # uploaded files waiting for the sender (upload.py)
 
 LIMIT = 10              # active jobs (queued + sending); more answer 429
 DEDUPE_SECS = 600       # the same text to the same chat again within this window is refused
@@ -28,6 +29,13 @@ VERIFY_SECS = 10        # after the 发送 click: look for the message this long
 LATE_SECS = 600         # an uncertain job is still matched for this long (then it is final)
 COOLDOWN = 4            # seconds between two jobs
 MAX_TEXT = 2000
+# files: no size limit. The wait for WeChat's database grows with the size (WeChat may list a big file only once its
+# upload got going), and the copy in WeChat's container is kept a while after the job ended (still uploading).
+FILE_VERIFY_BASE = 30   # seconds
+FILE_VERIFY_RATE = 2 << 20      # + one second per this many bytes
+FILE_VERIFY_MAX = 600
+FILE_KEEP_BASE = 600    # after sent / uncertain: keep WeChat's copy this long ...
+FILE_KEEP_RATE = 256 << 10      # ... plus one second per this many bytes
 
 ACTIVE = ('queued', 'sending')
 
@@ -58,7 +66,49 @@ def conn(path=None):
             c.commit()
         except sqlite3.OperationalError:            # another process added it first
             pass
+    cols = {r[1] for r in c.execute('pragma table_info(send_queue)')}
+    for col, typ in (('kind', 'text'), ('file_path', 'text'), ('file_name', 'text'), ('file_size', 'int'), ('file_sha', 'text')):
+        if col not in cols:
+            try:
+                c.execute(f'alter table send_queue add column {col} {typ}')
+                c.commit()
+            except sqlite3.OperationalError:
+                pass
     return c
+
+
+def is_file(r):
+    try:
+        return (r['kind'] or '') == 'file'
+    except (KeyError, IndexError):
+        return False
+
+
+def verify_secs(r):
+    """How long after the 发送 click a job is looked for before it is reported uncertain."""
+    if not is_file(r):
+        return VERIFY_SECS
+    return min(FILE_VERIFY_MAX, FILE_VERIFY_BASE + int(r['file_size'] or 0) // FILE_VERIFY_RATE)
+
+
+def late_secs(r):
+    """How long an uncertain job is still matched (then it is final)."""
+    return max(LATE_SECS, 3 * verify_secs(r)) if is_file(r) else LATE_SECS
+
+
+def file_keep_until(r):
+    """Until when the copy of a file job in WeChat's container must stay (None: keep, the job is not over).
+    Failed jobs stopped before the 发送 click: nothing reads the file. Sent or uncertain: WeChat may still be
+    uploading it, so it stays a grace period that grows with the size."""
+    st = r['state']
+    if st in ACTIVE:
+        return None
+    if st == 'failed':
+        return r['finished'] or 0
+    grace = FILE_KEEP_BASE + int(r['file_size'] or 0) // FILE_KEEP_RATE
+    if st == 'uncertain':
+        return (r['submitted'] or r['finished'] or 0) + late_secs(r) + grace
+    return (r['finished'] or 0) + grace
 
 
 def _norm(t):
@@ -153,6 +203,10 @@ def public(r, pos=None):
         d['finished'] = int(r['finished'])
     if r['state'] == 'uncertain' and r['shot']:
         d['screenshot'] = True
+    if is_file(r):
+        d['kind'] = 'file'
+        d['file_name'] = r['file_name']
+        d['file_size'] = r['file_size']
     return d
 
 
@@ -175,7 +229,7 @@ def enqueue(chat, chat_name, text, via, draft_id=None, id_floor=0, now=None):
     try:
         c.execute('begin immediate')
         expire(c, now)
-        dup = c.execute("select * from send_queue where chat=? and text=? and (state in ('queued','sending') or "
+        dup = c.execute("select * from send_queue where chat=? and text=? and coalesce(kind, '')!='file' and (state in ('queued','sending') or "
                         "(state in ('sent','uncertain') and created>?)) order by id desc limit 1",
                         (chat, text, now - DEDUPE_SECS)).fetchone()
         if dup:
@@ -191,6 +245,63 @@ def enqueue(chat, chat_name, text, via, draft_id=None, id_floor=0, now=None):
         c.commit()
         jid = cur.lastrowid
         return public(c.execute('select * from send_queue where id=?', (jid,)).fetchone(), position(c, jid))
+    finally:
+        c.close()
+
+
+def enqueue_file(chat, chat_name, path, name, size, sha, via, id_floor=0, now=None):
+    """Add a job that sends the file at `path` (a staging copy, see upload.py). 429 like enqueue; 409 for the same
+    file (same SHA-256) to the same chat still pending or sent in the last DEDUPE_SECS. No size limit."""
+    now = now or time.time()
+    if not may_send(chat):
+        raise QueueError('not_sendable', NOT_SENDABLE, 403)
+    if not path or not os.path.isfile(path):
+        raise QueueError('no_file', '没有收到文件')
+    if not size:
+        raise QueueError('empty', '文件是空的（0 字节），微信不能发送')
+    import upload
+    label = ('[图片] ' if upload.kind_of(name) == 'image' else '[文件] ') + name
+    c = conn()
+    try:
+        c.execute('begin immediate')
+        expire(c, now)
+        dup = c.execute("select * from send_queue where chat=? and kind='file' and file_sha=? and (state in ('queued','sending') or "
+                        "(state in ('sent','uncertain') and created>?)) order by id desc limit 1",
+                        (chat, sha, now - DEDUPE_SECS)).fetchone()
+        if dup:
+            c.rollback()
+            raise QueueError('duplicate', f'同一个文件刚刚已排队或发过（任务 {dup["id"]}，{dup["state"]}），不重复发送',
+                             409, job_id=dup['id'], status_now=dup['state'])
+        n = c.execute("select count(*) from send_queue where state in ('queued','sending')").fetchone()[0]
+        if n >= LIMIT:
+            c.rollback()
+            raise QueueError('busy', f'微信发送队列已满（{n} 条待发），稍后再试', 429, retry_after=30)
+        cur = c.execute('insert into send_queue(chat, chat_name, text, via, created, id_floor, kind, file_path, file_name, '
+                        'file_size, file_sha) values(?,?,?,?,?,?,?,?,?,?,?)',
+                        (chat, chat_name, label, via, now, int(id_floor or 0), 'file', path, name, int(size), sha))
+        c.commit()
+        jid = cur.lastrowid
+        return public(c.execute('select * from send_queue where id=?', (jid,)).fetchone(), position(c, jid))
+    finally:
+        c.close()
+
+
+def staged_dirs():
+    """Staging directory -> state of the job that uses it (for upload.sweep)."""
+    if not os.path.exists(PATH):
+        return {}
+    c = conn()
+    try:
+        return {os.path.dirname(r[0]): r[1] for r in c.execute("select file_path, state from send_queue where file_path is not null")}
+    finally:
+        c.close()
+
+
+def job_row(jid):
+    c = conn()
+    try:
+        r = c.execute('select * from send_queue where id=?', (jid,)).fetchone()
+        return dict(r) if r else None
     finally:
         c.close()
 
@@ -262,9 +373,11 @@ def verify_pass(find, now=None, store=None):
     try:
         expire(c, now); c.commit()
         rows = c.execute("select * from send_queue where (state='sending' and phase='verifying') or "
-                         "(state='uncertain' and submitted>?)", (now - LATE_SECS,)).fetchall()
+                         "(state='uncertain' and submitted>?)", (now - max(LATE_SECS, 3 * FILE_VERIFY_MAX),)).fetchall()
         changed = []
         for r in rows:
+            if r['state'] == 'uncertain' and (r['submitted'] or 0) <= now - late_secs(r):
+                continue
             mid = find(r)
             if mid:
                 note = '迟到确认：超时后在微信库里找到了这条' if r['state'] == 'uncertain' else r['note']
@@ -277,10 +390,10 @@ def verify_pass(find, now=None, store=None):
                     except OSError:
                         pass
                     c.execute('update send_queue set shot=null where id=?', (r['id'],))
-            elif r['state'] == 'sending' and now - (r['submitted'] or now) > VERIFY_SECS:
+            elif r['state'] == 'sending' and now - (r['submitted'] or now) > verify_secs(r):
                 c.execute("update send_queue set state='uncertain', phase=null, finished=?, error='not_in_db', "
                           "note=coalesce(note, '') || ? where id=?",
-                          (now, f'点「发送」后 {VERIFY_SECS} 秒内没在微信库里找到这条；不会自动重发，请到微信里看一眼', r['id']))
+                          (now, f'点「发送」后 {verify_secs(r)} 秒内没在微信库里找到这条；不会自动重发，请到微信里看一眼', r['id']))
                 changed.append((r['id'], 'uncertain'))
         c.commit()
         return changed

@@ -64,6 +64,14 @@ main.enter{animation:pgin .16s ease-out}main.enter-back{animation:pgback .16s ea
  padding:8px 16px calc(8px + env(safe-area-inset-bottom));border-top:1px solid var(--line);display:flex;align-items:flex-end;gap:8px}
 .compose textarea{flex:1;min-width:0;margin:0;resize:none;min-height:44px;max-height:124px;padding:10px;field-sizing:content;overflow-y:auto}
 .compose button{margin:0;min-height:44px;flex:none}
+.compose textarea::placeholder{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+/* 📎 (WeChat chats): a 44px square that opens the file / photo picker; the input itself is invisible on top of it */
+.wxfile{display:none}
+.compose .clip{position:relative;flex:none;width:44px;height:44px;display:flex;align-items:center;justify-content:center;
+ border:1px solid var(--line);border-radius:10px;font-size:20px;cursor:pointer;box-sizing:border-box}
+.compose .clip input{position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:pointer;margin:0;padding:0;font-size:0}
+.compose .clip.busy{opacity:.45;pointer-events:none}
+.draft .fname{overflow-wrap:anywhere}
 main:has(.compose){padding-bottom:0;display:flex;flex-direction:column;min-height:100vh;min-height:100dvh;box-sizing:border-box}
 /* a short chat: the bar still sits at the bottom of the screen, not right under the last message */
 main>.compose{margin-top:auto}main>#sendqbox,main>#syncnote{margin-bottom:14px}

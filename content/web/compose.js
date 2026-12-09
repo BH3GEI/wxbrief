@@ -14,3 +14,20 @@ function wxbCompose(f){var b=f.querySelector('button');if(f.dataset.sent||!f.tex
   .then(function(r){return r.text()}).then(function(h){box.innerHTML=h}).catch(function(){})
   .then(function(){setTimeout(tick,2000)})}
  setTimeout(tick,1500)})()
+/* The 📎 on a WeChat chat page: the picked files are uploaded at once (c and n first, so the server can refuse before
+   reading a file), with the progress shown in the text box; then the page reloads and shows the send status.
+   Without XHR the form is submitted normally. */
+function wxbFile(inp){var f=document.getElementById('wxfile');if(!inp.files||!inp.files.length||!f||f.dataset.sent)return;
+ f.dataset.sent='1';var lab=inp.parentNode,t=document.querySelector('form.compose textarea'),ph=t&&t.placeholder;
+ lab.classList.add('busy');function say(s){if(t){t.value='';t.placeholder=s}}
+ if(!window.FormData||!window.XMLHttpRequest){f.submit();return}
+ var d=new FormData();d.append('c',f.c.value);d.append('n',f.n.value);
+ for(var i=0;i<inp.files.length;i++)d.append('f',inp.files[i],inp.files[i].name);
+ var x=new XMLHttpRequest();x.open('POST',f.action);
+ x.upload.onprogress=function(e){if(e.lengthComputable)say('上传中 '+Math.floor(e.loaded*100/e.total)+'%…')};
+ x.onload=function(){var u=x.responseURL;if(x.status<300&&u){u=u.split('#')[0];
+  if(u===location.href.split('#')[0]){location.hash='sendq';location.reload()}else location.replace(u+'#sendq');return}
+  document.open();document.write(x.responseText);document.close()};
+ x.onerror=function(){f.dataset.sent='';lab.classList.remove('busy');inp.value='';say('上传失败，请重试');
+  setTimeout(function(){if(t)t.placeholder=ph},4000)};
+ say('上传中…');x.send(d)}

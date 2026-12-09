@@ -215,7 +215,8 @@ try:
     code, r = sf('tg:u7', 'ok.bin', b'x' * (25 * 1024 * 1024))
     check('25 MB is fine from the user account', code == 200 and fake.files[-1][2] == 25 * 1024 * 1024, str(code))
     ctx.TGS.set_allowed([])
-    check('WeChat chats are refused', sf('wxid_a', 'a.png')[0] == 404)
+    code, r = sf('wxid_a', 'a.png')
+    check('WeChat chats are refused here (no sender / not sendable)', code in (400, 403) and r.get('error') in ('wechat_send_unsupported', 'not_sendable'), str((code, r)))
     check('help documents send_file for tg:me', 'send_file' in call('/api/help?for=all', raw=True)[1].decode() and '50MB' in call('/api/help?for=all', raw=True)[1].decode())
     import urllib.parse as up
     def post_form(path, **kv):
