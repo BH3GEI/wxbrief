@@ -260,7 +260,7 @@ def agent_line(base, key, which='all'):
     wx = ('微信：GET /api/chats?source=wechat 列会话，GET /api/messages?chat=会话ID&since=秒级时间戳 取消息，'
           'GET /api/search?q=关键词 搜索，GET /api/contacts?source=wechat 查通讯录（含没聊过的人），消息里有 media.url 的用 GET /api/media/消息ID 下载图片/视频/文件/语音原件（同名文件发过多次时按消息时间取对应那份；取不准时响应头带 X-Brief-Warning: same-name-file-uncertain，请提醒我核对版本）。'
           '要回复时：POST /api/send，JSON {chat: 会话ID, text: 文本}。微信只能发给我在设置页勾选的「可发送白名单」里的会话，其余会话只生成草稿供我复制、绝不发送；名单内默认进草稿，等我在页面上点两次「发送」，我在名单里打开了「Agent 直发」的直接进发送队列。返回 job_id 的用 GET /api/send_status/job_id 查结果（sent 才算发出）。也可以 POST /api/drafts 只起草。'
-          '发文件/图片（不限大小，只能发给打开了「Agent 直发」的会话）：curl -F chat=会话ID -F file=@路径 /api/send_file（multipart 流式上传），同样返回 job_id。')
+          '发文件/图片（单个最大 1 GB，与微信桌面版官方上限一致；只能发给打开了「Agent 直发」的会话）：curl -F chat=会话ID -F file=@路径 /api/send_file（multipart 流式上传），同样返回 job_id。')
     t = ('Telegram：GET /api/chats?source=telegram 列出我所有的会话（会话ID 形如 tg:u123）；GET /api/messages?chat=会话ID 取消息，'
          '应用会自己从 Telegram 现查，第一次默认只拉最近 200 条（&limit= 最多 500）；要更早的加 &days=N 补齐最近 N 天'
          '（消息多时一次补不完，再调一次接着补），找很早的某句话用 /api/search?q=…&source=telegram&live=1；&live=0 只看缓存。图片/文件/语音默认只有占位，'
@@ -329,7 +329,7 @@ GET /api/send_status   最近 20 条发送记录。
     发送方式：在云微信窗口里打开会话，用文字识别核对聊天标题和目标名完全一致、输入框为空，才粘贴，再核对并点击微信右下角的绿色「发送」按钮（从不按回车）；之后在微信数据库里确认（发送者是我、时间在点击之后、文字一致）。
     不要轮询太勤：每 2 秒查一次就够，一条通常 5 到 15 秒出结果。文字最多 2000 字；文件和图片见下。
 发文件/图片（懒猫版）：POST /api/send_file，只能发给可发送白名单里打开了「Agent 直发」的会话（文件没有草稿：
-    不在白名单返回 403 not_sendable，在白名单但「Agent 直发」关着返回 403 needs_direct，都不保存文件）。不限文件大小，三种传法：
+    不在白名单返回 403 not_sendable，在白名单但「Agent 直发」关着返回 403 needs_direct，都不保存文件）。单个文件最大 1 GB（与微信桌面版官方上限一致，超过返回 413 file_too_large），三种传法：
     1. multipart 流式上传（推荐，大文件也不占内存）：
        curl -H "Authorization: Bearer <key>" -F chat=会话ID -F file=@/路径/报告.pdf {base}/api/send_file
        可以带多个 -F file=@…，每个文件一个任务（返回第一个任务，jobs 里是全部）。chat 写在文件前面（或写在网址 ?chat= 里），不能发时立即拒绝、不读文件。

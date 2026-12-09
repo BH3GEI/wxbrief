@@ -18,6 +18,7 @@ function wxbCompose(f){var b=f.querySelector('button');if(f.dataset.sent||!f.tex
    reading a file), with the progress shown in the text box; then the page reloads and shows the send status.
    Without XHR the form is submitted normally. */
 function wxbFile(inp){var f=document.getElementById('wxfile');if(!inp.files||!inp.files.length||!f||f.dataset.sent)return;
+ for(var k=0;k<inp.files.length;k++)if(inp.files[k].size>1073741824){alert(inp.files[k].name+' 超过上限：单个文件最大 1 GB（与微信桌面版官方上限一致）');inp.value='';return}
  f.dataset.sent='1';var lab=inp.parentNode,t=document.querySelector('form.compose textarea'),ph=t&&t.placeholder;
  lab.classList.add('busy');function say(s){if(t){t.value='';t.placeholder=s}}
  if(!window.FormData||!window.XMLHttpRequest){f.submit();return}

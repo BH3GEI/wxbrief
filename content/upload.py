@@ -1,5 +1,5 @@
-"""Files on their way to the cloud WeChat: streamed from the request straight to disk (no size limit, nothing big in
-memory), kept in VAR/sendfiles/<token>/<name> until the sender has copied them into WeChat's container.
+"""Files on their way to the cloud WeChat: streamed from the request straight to disk (at most MAX_FILE each, the cloud
+WeChat desktop's own limit; nothing big in memory), kept in VAR/sendfiles/<token>/<name> until the sender has copied them into WeChat's container.
 
   safe_name(name)          a file name that cannot leave its directory (no / \\ .. control characters, <= 200 bytes)
   new_dir()                a fresh staging directory
@@ -18,6 +18,8 @@ FIELD_MAX = 1 << 20         # a non-file form field (chat, text...) is kept in m
 HEAD_MAX = 16 << 10         # the headers of one part
 MARGIN = 512 << 20          # free space left in VAR after the upload
 NAME_BYTES = 200
+MAX_FILE = 1024 << 20      # one file: 1 GB (1024 MiB), the same as WeChat for desktop
+TOO_BIG = '单个文件最大 1 GB（与微信桌面版官方上限一致）'
 
 IMAGE_EXT = {'.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.heic', '.heif', '.tif', '.tiff'}
 VIDEO_EXT = {'.mp4', '.mov', '.m4v', '.avi', '.mkv', '.3gp'}
@@ -203,7 +205,10 @@ class Multipart:
                 h = hashlib.sha256()
                 with open(path, 'xb') as f:
                     def w(b):
-                        f.write(b); h.update(b); rec['size'] += len(b)
+                        rec['size'] += len(b)
+                        if rec['size'] > MAX_FILE:
+                            raise UploadError('file_too_large', f'{rec["name"]} 超过上限：' + TOO_BIG, 413)
+                        f.write(b); h.update(b)
                     self._until(w)
                 rec['sha'] = h.hexdigest()
 

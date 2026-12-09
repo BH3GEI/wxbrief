@@ -390,13 +390,35 @@ try:
     ct, body = mp_body([('n', 'n4'), ('c', 'wxid_b'), ('f', ('y.jpg', b'y' * 10))])
     code, out, _ = post('/chat/send_file', body, ct, auth=False)
     check('page upload with fields out of order: refused', code == 400 and staging() == st0)
+    # one file at most 1 GB (WeChat for desktop); tested with the limit lowered
+    check('limit: 1 GB = 1024 MiB', upload.MAX_FILE == 1024 << 20)
+    real_max = upload.MAX_FILE; upload.MAX_FILE = 100000
+    st0 = staging()
+    code, r = pj('/api/send_file?chat=wxid_a&name=big.bin', b'x' * 100001, 'application/octet-stream')
+    check('raw over the limit: 413 file_too_large before reading, nothing staged', code == 413 and r.get('error') == 'file_too_large'
+          and '1 GB' in r.get('message', '') and staging() == st0, (code, r))
+    code, r = pj('/api/send_file?chat=wxid_a&name=ok.bin', b'y' * 100000, 'application/octet-stream')
+    check('raw exactly at the limit: queued', code == 200 and r.get('file_size') == 100000, (code, r))
+    st0 = staging()
+    ct, body = mp_body([('chat', 'wxid_a'), ('file', ('小.txt', b'small')), ('file', ('big.bin', os.urandom(150000)))])
+    code, r = pj('/api/send_file', body, ct)
+    check('multipart with a file over the limit: 413, all staged parts removed', code == 413 and r.get('error') == 'file_too_large'
+          and staging() == st0, (code, r))
+    fbig = staged('大.bin', b'z' * 100001)
+    try:
+        sendq.enqueue_file('wxid_a', '小王', fbig['path'], fbig['name'], fbig['size'], fbig['sha'], 'allowlist', 0); check('queue refuses over the limit', False)
+    except sendq.QueueError as e:
+        check('queue refuses over the limit (413)', e.status == 413 and e.code == 'file_too_large')
+    upload.remove_dir(os.path.dirname(fbig['path']))
+    upload.MAX_FILE = real_max
+    check('page script checks 1 GB before uploading', '1073741824' in urllib.request.urlopen(B + '/chat?c=wxid_b').read().decode())
     os.remove(sendq.ALIVE)
     real_lazy = api.runenv.LAZYCAT; api.runenv.LAZYCAT = False
     code, r = pj('/api/send_file?chat=wxid_a&name=a.pdf', b'x', 'application/octet-stream')
     check('no sender on this machine: refused (400 wechat_send_unsupported)', code == 400 and r.get('error') == 'wechat_send_unsupported', (code, r))
     api.runenv.LAZYCAT = real_lazy
     help_ = urllib.request.urlopen(B + '/api/help?for=all').read().decode()
-    check('help documents WeChat files (multipart, raw, Agent 直发)', '发文件/图片（懒猫版）' in help_ and '-F file=@' in help_
+    check('help documents WeChat files (multipart, raw, Agent 直发, 1 GB as WeChat)', '发文件/图片（懒猫版）' in help_ and '与微信桌面版官方上限一致' in help_ and '-F file=@' in help_
           and 'application/octet-stream' in help_ and 'needs_direct' in help_ and '{base}' not in help_)
     srv.shutdown()
 finally:

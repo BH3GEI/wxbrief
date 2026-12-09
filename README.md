@@ -33,7 +33,7 @@ GET  /api/contacts?q=&source=&kind=&type=
 GET  /api/media/<消息id>[?thumb=1][&format=silk]
 POST /api/send     {"chat", "text", "note"}    # 收藏夹、自己领的 bot、白名单里的会话直接发出；其他 Telegram 会话进草稿
 POST /api/send_file {"chat", "name", "data", "text"}  # base64 文件：自己的话题（20MB）或收藏夹/白名单会话（用户账号，50MB；图片显示为图，mp4 可直接播放）
-                    # 也可 multipart（curl -F chat=… -F file=@路径）或原始上传（octet-stream + ?chat=&name=）；微信「Agent 直发」会话不限大小
+                    # 也可 multipart（curl -F chat=… -F file=@路径）或原始上传（octet-stream + ?chat=&name=）；微信「Agent 直发」会话单个最大 1 GB
 POST /api/drafts   {"chat", "body", "note"}    # 建议回复（微信用这个，由本人复制）
 GET  /api/drafts[?chat=]      DELETE /api/drafts/<id>
 GET  /api/bots     POST /api/bots {"purpose"}     POST /api/bots/release {"chat"}
@@ -66,7 +66,7 @@ GET  /api/status   GET /api/help
   草稿在别处被改过时拒绝（409），不会发出没看过的内容。
 - 会话页底部有输入框，本人可直接发消息：Telegram 会话立即发出（BotFather 和 agent 话题除外）；微信会话直接进入发送队列，同样核对会话标题、回查底库，页面上实时显示排队中 / 发送中 / 已发出 / 不确定 / 未发出。每个表单只提交一次（连点、刷新重发都只算一次）。
 - 结果：`GET /api/send_status/<job_id>`（queued / sending / sent / uncertain / failed），网页微信页的「微信发送」列出最近记录。
-- **文件和图片（0.9.47，不限大小）**：会话页输入条左侧的 📎 选择文件或相册照片，选完即上传并进入同一个队列（可多选，每个文件一个任务）；
+- **文件和图片（0.9.47；0.9.48 起单个最大 1 GB，与微信桌面版官方上限一致）**：会话页输入条左侧的 📎 选择文件或相册照片，选完即上传并进入同一个队列（可多选，每个文件一个任务）；
   agent 用 `POST /api/send_file`（multipart 或原始上传流式写盘，小文件也可照旧 JSON + base64），只能发给打开了「Agent 直发」的会话，
   其余返回 403（`not_sendable` / `needs_direct`），在读取文件之前就拒绝，文件没有草稿。上传直接写到 `VAR/sendfiles/<目录>/<文件名>`
   （文件名去掉路径、控制字符和 `<>:"|?*`，不会跑出目录），发送时 capture 服务把它复制到云微信容器的 `/tmp/wxbrief_send/<任务号>/<文件名>`，

@@ -117,7 +117,7 @@ def make_handler(K):
               JSON {chat, name, data: base64, text}                       (as before; Telegram, and small files)
               multipart/form-data: fields chat, text, one or more file parts (curl -F chat=… -F file=@path)
               raw body (Content-Type: application/octet-stream): ?chat=…&name=…&text=… or X-Chat / X-File-Name headers
-            The last two stream to disk (no size limit for WeChat). WeChat chats: only those with 「Agent 直发」 on."""
+            The last two stream to disk (WeChat: at most 1 GB per file, as WeChat for desktop). WeChat chats: only those with 「Agent 直发」 on."""
             q = parse_qs(u.query)
             g = lambda k, h: (q.get(k, [''])[0] or unquote(self.headers.get(h) or '')).strip()
             ct = self.headers.get('Content-Type') or ''
@@ -160,6 +160,8 @@ def make_handler(K):
                 if mode == 'raw':
                     if not to:
                         raise tg.TGError('missing_chat', '原始上传要在网址里带 ?chat=会话ID&name=文件名（或请求头 X-Chat / X-File-Name）')
+                    if n > upload.MAX_FILE and not (tg.is_tg(to) or tgbot.is_bot(to)):
+                        raise upload.UploadError('file_too_large', upload.TOO_BIG, 413)
                     if not upload.free_ok(n):
                         raise upload.UploadError('no_space', f'磁盘空间不够放下这个文件（{n} 字节）', 507)
                     d = upload.new_dir()
@@ -240,7 +242,7 @@ def make_handler(K):
             return self.send(json.dumps(res, ensure_ascii=False), code, 'application/json; charset=utf-8')
         def page_send_file(self, u):
             """POST /chat/send_file from the 📎 on a WeChat chat page (multipart: c, n, then the files). The user picked
-            the files, so no approval step; only chats in the sendable list. Streams to disk, no size limit."""
+            the files, so no approval step; only chats in the sendable list. Streams to disk, at most 1 GB per file."""
             n = self.content_length()
             self.left_over = n
             st = {}

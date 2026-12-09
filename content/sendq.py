@@ -29,7 +29,7 @@ VERIFY_SECS = 10        # after the 发送 click: look for the message this long
 LATE_SECS = 600         # an uncertain job is still matched for this long (then it is final)
 COOLDOWN = 4            # seconds between two jobs
 MAX_TEXT = 2000
-# files: no size limit. The wait for WeChat's database grows with the size (WeChat may list a big file only once its
+# files: at most upload.MAX_FILE (1 GB, as WeChat for desktop). The wait for WeChat's database grows with the size (WeChat may list a big file only once its
 # upload got going), and the copy in WeChat's container is kept a while after the job ended (still uploading).
 FILE_VERIFY_BASE = 30   # seconds
 FILE_VERIFY_RATE = 2 << 20      # + one second per this many bytes
@@ -251,7 +251,7 @@ def enqueue(chat, chat_name, text, via, draft_id=None, id_floor=0, now=None):
 
 def enqueue_file(chat, chat_name, path, name, size, sha, via, id_floor=0, now=None):
     """Add a job that sends the file at `path` (a staging copy, see upload.py). 429 like enqueue; 409 for the same
-    file (same SHA-256) to the same chat still pending or sent in the last DEDUPE_SECS. No size limit."""
+    file (same SHA-256) to the same chat still pending or sent in the last DEDUPE_SECS. At most upload.MAX_FILE."""
     now = now or time.time()
     if not may_send(chat):
         raise QueueError('not_sendable', NOT_SENDABLE, 403)
@@ -260,6 +260,8 @@ def enqueue_file(chat, chat_name, path, name, size, sha, via, id_floor=0, now=No
     if not size:
         raise QueueError('empty', '文件是空的（0 字节），微信不能发送')
     import upload
+    if int(size) > upload.MAX_FILE:
+        raise QueueError('file_too_large', upload.TOO_BIG, 413)
     label = ('[图片] ' if upload.kind_of(name) == 'image' else '[文件] ') + name
     c = conn()
     try:
