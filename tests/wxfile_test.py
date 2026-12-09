@@ -412,6 +412,11 @@ try:
     upload.remove_dir(os.path.dirname(fbig['path']))
     upload.MAX_FILE = real_max
     check('page script checks 1 GB before uploading', '1073741824' in urllib.request.urlopen(B + '/chat?c=wxid_b').read().decode())
+    hb = urllib.request.urlopen(B + '/chat?c=wxid_b').read().decode()
+    check('chat page: keyboard handling (visualViewport, bar fixed above the keyboard, room for it)',
+          'visualViewport' in hb and "classList.add('kb')" in hb and 'kbph' in hb and '.compose.kb{position:fixed' in hb)
+    check('chat page: stays on the newest message (ResizeObserver, pageshow, image loads)',
+          'ResizeObserver' in hb and "'pageshow'" in hb and "document.images" in hb)
     os.remove(sendq.ALIVE)
     real_lazy = api.runenv.LAZYCAT; api.runenv.LAZYCAT = False
     code, r = pj('/api/send_file?chat=wxid_a&name=a.pdf', b'x', 'application/octet-stream')
