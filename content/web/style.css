@@ -72,3 +72,8 @@ details.sendq>summary::-webkit-details-marker{display:none}
 details.sendq>summary .more:after{content:"展开"}details.sendq[open]>summary .more:after{content:"收起"}
 details.sendq>summary form button{margin:0}
 summary{min-height:40px;padding:9px 0;cursor:pointer}
+.top.bar{justify-content:flex-start;flex-wrap:nowrap}.top.bar>span{margin-left:auto;flex:none}
+.top .bt{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:17px}
+a.back{display:inline-flex;align-items:center;justify-content:center;flex:none;min-width:44px;min-height:44px;padding:0 12px 0 8px;margin-left:-8px;
+ color:var(--acc);font-size:16px;font-weight:600;border-radius:10px;-webkit-tap-highlight-color:transparent}
+a.back:active{background:color-mix(in srgb,var(--acc) 14%,transparent)}

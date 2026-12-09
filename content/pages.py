@@ -146,6 +146,9 @@ LOAD_HTML = _asset('loading.html')
 
 def page(title, body, auto=''):
     js = AUTO_JS.replace('__QUERY__', auto) if auto else ''
+    if not body.lstrip().startswith('<div class="top'):
+        # pages without a bar of their own (errors, results of a form): a back button all the same
+        body = backbar('/', title, history=True) + body
     return (f'<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">'
             f'<title>{html.escape(title)}</title><style>{CSS}</style></head><body><main>{body}{js}</main>{LOAD_HTML}</body></html>')
 
@@ -206,7 +209,7 @@ def snippet(text, q, width=70):
             + html.escape(t[i + len(q):b]) + ('…' if b < len(t) else ''))
 
 def tgsearch_page(q):
-    out = [topbar('tg'), f'<form action="/tgsearch"><input name="q" value="{html.escape(q)}" placeholder="在 Telegram 里搜全部历史"></form>']
+    out = [backbar('/tg', '搜 Telegram'), f'<form action="/tgsearch"><input name="q" value="{html.escape(q)}" placeholder="在 Telegram 里搜全部历史"></form>']
     if q.strip():
         try:
             hits = ctx.TGS.search_live(q, None, 50)
@@ -255,9 +258,19 @@ def topbar(active):
     return (f'<div class="top"><b>消息简报</b><span>{refresh_btn("/" if active == "wx" else "/tg")} <a class="btn" href="/settings">设置</a> <a class="btn" href="/keys">API key</a></span></div>'
             f'<div class="tabs"><a{on("wx")} href="/">微信</a><a{on("tg")} href="/tg">Telegram</a></div>')
 
+def backbar(href, title='', extra='', history=False):
+    """The sticky top bar of every page below a list: a big 「← 返回」 at the far left (44x44 at least, works inside
+    in-app web views that have no back button of their own). history=True: go back in the tab's history when the
+    previous page was one of ours, else to href."""
+    hb = (' onclick="if(document.referrer.indexOf(location.origin+\'/\')===0&&history.length>1){history.back();return false}"'
+          if history else '')
+    t = f'<b class="bt">{html.escape(title)}</b>' if title else ''
+    return (f'<div class="top bar"><a class="back" href="{html.escape(href, quote=True)}"{hb}>← 返回</a>{t}'
+            + (f'<span>{extra}</span>' if extra else '') + '</div>')
+
 def home(K, q):
     s = q.get('q', [''])[0]
-    out = [topbar('wx'), f'<form><input name="q" value="{html.escape(s)}" placeholder="搜会话或消息"></form>']
+    out = [backbar('/', '搜索结果') if s else topbar('wx'), f'<form><input name="q" value="{html.escape(s)}" placeholder="搜会话或消息"></form>']
     if K.state != 'ok' or K.pending():
         out.append('<a class="err" style="display:block" href="/settings">' + runenv.wx_label() +
                    '密钥有问题，读不到新消息 · 去设置处理 →</a>')
@@ -418,7 +431,7 @@ def chat(q):
     isbot = tgbot.is_bot(cid)
     back = '/tg' if tg.is_tg(cid) or isbot else '/'
     here = '/chat?c=' + urllib.parse.quote(cid)
-    out = [f'<div class="top"><a class="sub back" href="{back}">← 返回</a><span>{auto_toggle()} {refresh_btn(here)}</span></div><h3>{html.escape(name)}</h3>']
+    out = [backbar(back, '', f'{auto_toggle()} {refresh_btn(here)}') + f'<h3>{html.escape(name)}</h3>']
     if isbot and ctx.BOTS:
         t = ctx.BOTS.get(cid) or {}
         out.append(f"<p class=\"sub\">{html.escape(t.get('holder_name') or '')} 开的话题 · 用途：{html.escape(t.get('purpose') or '')} · "
@@ -508,7 +521,7 @@ KEYS_JS = '<script>' + _asset('keys.js') + '</script>'
 
 def keys_page(base, new_id=None):
     e = html.escape
-    out = ['<p><a class="sub back" href="/">← 返回</a></p><h3>API key 管理</h3>',
+    out = [backbar('/', 'API key 管理'),
            '<p class="sub">每个 agent 用一个 key。泄露了就“重置”（换新 key，名字不变），不用了就“吊销”。每个 key 下面是一行给 agent 的说明（已含 key），复制给 agent 即可。'
            '每个 key 有三份说明：<b>全部</b>、<b>微信</b>、<b>Telegram</b>，按这个 agent 要用的范围选一份复制（只是告诉它怎么用，key 本身的权限不变）。完整用法见 <a class="file" href="/api/help">/api/help</a>。</p>']
     keys = ctx.APIKEYS.list()
@@ -586,7 +599,7 @@ TG_CHECK = {'running': False, 'at': 0, 'error': ''}
 def settings_page(K):
     st = ctx.TGS.status()
     e = html.escape
-    out = ['<p><a class="sub back" href="/">← 返回</a></p><h3>设置</h3>']
+    out = [backbar('/', '设置')]
     out.append('<div class="sec"><h3>' + runenv.wx_label() + '密钥</h3>' + _key_body(K) + '</div>')
     t = ['<div class="sec"><h3>Telegram</h3>']
     state = st['state']

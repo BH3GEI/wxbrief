@@ -781,6 +781,16 @@ try:
     check('CSS: inputs and textareas 16px sans-serif (no iOS zoom), touch-action, no sideways scroll',
           'textarea{width:100%;font:16px/1.45 -apple-system' in pages.CSS and 'input,select{width:100%;font:16px/1.45' in pages.CSS
           and 'touch-action:manipulation' in pages.CSS and 'overflow-x:clip' in pages.CSS and 'viewport-fit=cover' in page)
+    for path, want in (('/', False), ('/tg', False), ('/chat?c=wxid_b', True), ('/settings', True), ('/keys', True),
+                       ('/?q=x', True), ('/tgsearch?q=', True)):
+        h = urllib.request.urlopen(B + path).read().decode()
+        bar = h.find('<div class="top bar"><a class="back"')
+        check(f'back button {"in the sticky bar, far left" if want else "absent (top-level list)"}: {path}', (bar > -1) == want
+              and (not want or h.find('class="back"') == bar + len('<div class="top bar"><a ')))
+    code, body = form('/wx/send', id='999999', v='x')
+    code, body = form('/chat/send', c='wxid_zz', text='x', n='backtest')
+    check('error pages get a back button that returns to the previous page', 'class="back"' in body and 'history.back()' in body)
+    check('CSS: back button is at least 44x44', 'a.back{' in pages.CSS and 'min-width:44px;min-height:44px' in pages.CSS)
     check('CSS: sticky top bar and sticky compose bar with safe areas', '.top{' in pages.CSS and 'position:sticky;top:0' in pages.CSS
           and 'position:sticky;bottom:0' in pages.CSS and 'env(safe-area-inset-bottom)' in pages.CSS and 'env(safe-area-inset-top)' in pages.CSS)
     # ---- compose box on the WeChat chat page: straight into the queue (the user typed it), status shown live
