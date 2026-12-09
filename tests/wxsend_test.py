@@ -131,7 +131,7 @@ class FakeWeChat:
         elif names == ('backspace',):
             if self.focus == 'search':
                 self.search = ''; self.popup_open = False
-            elif getattr(self, 'selected', False):
+            elif getattr(self, 'selected', False) and not getattr(self, 'stuck_input', False):
                 self.inputs[self.current] = ''
         elif names == ('return',):
             raise AssertionError('Enter pressed (the sender must never press Enter)')
@@ -321,9 +321,14 @@ try:
     f = FakeWeChat(current='小王'); f.popup_open = True; f.sticky_popup = True
     check('a popup that will not close: aborted before typing', run(f, '程思哲')[:2] == ('abort', 'covered') and f.sent == [])
 
-    f = FakeWeChat(current='小王'); f.inputs['小王'] = '用户正在打的字'
+    f = FakeWeChat(current='小王'); f.inputs['小王'] = '残留'
     r = run(f, '程思哲')
-    check('someone typing in the open chat: aborted before any click', r[:2] == ('abort', 'user_typing') and f.inputs['小王'] == '用户正在打的字' and f.keys == [], r)
+    check('leftover in the open (other) chat: emptied first, then sent to the target', r[0] == 'submitted'
+          and f.inputs['小王'] == '' and f.sent == [('程思哲', '你好，测试')], (r, f.inputs, f.sent))
+    f = FakeWeChat(current='小王'); f.inputs['小王'] = '残留'; f.stuck_input = True
+    r = run(f, '程思哲')
+    check('leftover in the open chat that cannot be emptied: aborted (input_stuck), no search', r[:2] == ('abort', 'input_stuck')
+          and f.sent == [] and f.current == '小王' and f.search == '', r)
     f = FakeWeChat(current='小王'); f.search = '上次留下的'
     r = run(f, '程思哲')
     check('leftover search text is replaced, then sent', r[0] == 'submitted' and f.sent == [('程思哲', '你好，测试')], (r, f.search))
@@ -334,10 +339,21 @@ try:
     check('search focus failed: stray name removed from the input box, nothing sent',
           f.sent == [] and not f.inputs.get('小王'), (f.sent, f.inputs))
 
-    f = FakeWeChat(current='小王'); f.inputs['程思哲'] = '我正在打的字'
+    f = FakeWeChat(current='小王'); f.inputs['程思哲'] = '旧的残字'
     r = run(f, '程思哲')
-    check('input busy: aborted', r[:2] == ('abort', 'input_busy'), r)
-    check('input busy: user text untouched, nothing sent', f.inputs['程思哲'] == '我正在打的字' and f.sent == [])
+    check('leftover in the target chat: emptied, then only the new text sent', r[0] == 'submitted'
+          and f.sent == [('程思哲', '你好，测试')], (r, f.sent))
+    f = FakeWeChat(current='程思哲'); f.inputs['程思哲'] = '旧的残字'
+    r = run(f, '程思哲')
+    check('target already open with a leftover: emptied, only the new text sent', r[0] == 'submitted'
+          and f.sent == [('程思哲', '你好，测试')], (r, f.sent))
+    f = FakeWeChat(current='程思哲'); f.inputs['程思哲'] = '旧的残字'; f.stuck_input = True
+    r = run(f, '程思哲')
+    check('target leftover that cannot be emptied: aborted (input_stuck), nothing pasted or sent', r[:2] == ('abort', 'input_stuck')
+          and f.sent == [] and f.send_clicks == 0 and f.inputs['程思哲'] == '旧的残字' and 'ctrl+v' not in f.keys, (r, f.keys))
+    f = FakeWeChat(current='程思哲'); f.inputs['程思哲'] = '旧的残字'; f.covered = True
+    r = run(f, '程思哲')
+    check('leftover but the window is covered: aborted, box not touched', r[0] == 'abort' and f.inputs['程思哲'] == '旧的残字' and f.sent == [], r)
 
     f = FakeWeChat(current='小王', titles={'GAAC群@chatroom': 'GAAC Upstream Labs 战 队 讨 论 (13)'},
                    hits={'GAAC Upstream Labs 战队讨论': 'GAAC群@chatroom'}, labels={'GAAC Upstream Labs 战队讨论': 'GAAC Upstream Labs 战队讨论'})
@@ -465,7 +481,7 @@ try:
     r = run(f, '程思哲')
     check('no 发送 button: text taken out again', r[:2] == ('abort', 'no_send_button') and f.inputs.get('程思哲') == '' and '已从输入框清掉' in r[2], (r, f.inputs))
     r = run(f, '程思哲')
-    check('the next job on the same chat is not blocked by our leftover (input_busy)', r[:2] == ('abort', 'no_send_button'), r)
+    check('the next job on the same chat is not blocked by our leftover', r[:2] == ('abort', 'no_send_button'), r)
     f.button_shown = True
     r = run(f, '程思哲')
     check('...and goes out once the button is back', r[0] == 'submitted' and f.sent == [('程思哲', '你好，测试')], r)

@@ -425,10 +425,10 @@ class Sender:
             img, lay = self._look(win)
         if lay.chat_open and self._title_ok(img, lay, want)[0]:
             return img, lay
-        # the input box of the chat shown now must be empty: someone may be typing there, and a stray paste must be
-        # removable without loss
+        # the cloud WeChat is used by brief only (nobody types there): whatever is left in the input box of the chat
+        # shown now is a leftover; empty it, so a stray paste below can be taken out again without loss
         if lay.chat_open and has_ink(img, lay.input_box, lay.chat_bg):
-            raise Abort('user_typing', '当前打开的聊天输入框里有内容（可能有人正在打字），没有操作')
+            img, lay = self._empty_input(win, 'current')
         stray_safe = lay.chat_open
         self._click(win, lay.search_click)
         self.sleep(0.4)
@@ -533,6 +533,23 @@ class Sender:
                 if not ok:
                     raise Abort('popup', f'点「发送」前微信开着弹出窗口（{_desc(p)}，主窗口 {main[2]}x{main[3]}），没有发送')
 
+    def _empty_input(self, win, which):
+        """Empty the input box of the open chat (Ctrl+A, Backspace) and check it is empty. The text is never read.
+        Raises Abort if it cannot be emptied (covered, or still not empty afterwards)."""
+        img, lay = self._look(win)
+        if self.g.covered_at(win, *lay.input_click):
+            raise Abort('covered', '输入框里有残留文字，但输入框被别的窗口挡住了，没有操作')
+        for _ in range(2):
+            self.g.click(win, *lay.input_click)
+            self.sleep(0.3)
+            self.g.key('ctrl', 'a'); self.sleep(0.4); self.g.key('backspace'); self.sleep(0.5)
+            img, lay = self._look(win)
+            if not has_ink(img, lay.input_box, lay.chat_bg):
+                self.log(f'sender: leftover text in the {which} chat input box emptied')
+                return img, lay
+        self.log(f'sender: leftover text in the {which} chat input box could not be emptied')
+        raise Abort('input_stuck', '输入框里有残留文字，清空后仍不为空，没有发送（不会把旧字一起发出）')
+
     def _undo_paste(self, win, want):
         """Take our own pasted text out of the input box: only in the same main window, with the title still the
         chat we pasted into and the box not covered. True if the box is empty afterwards."""
@@ -581,7 +598,11 @@ class Sender:
         win = self._win()
         img, lay = self.open_chat(win, name)
         if has_ink(img, lay.input_box, lay.chat_bg):
-            raise Abort('input_busy', f'「{name}」的输入框里已经有内容（可能是你正在打的字），没有动它')
+            # a leftover in the target chat: empty it first, never send it along with the new text
+            img, lay = self._empty_input(win, 'target')
+            ok, got = self._title_ok(img, lay, want)
+            if not ok:
+                raise Abort('title_changed', f'清空输入框后标题变成了「{got}」，没有发送')
         if dry:
             return ('checked', None, f'已打开「{name}」并核对标题，输入框为空（演练，没有输入和发送）', None)
         self._click(win, lay.input_click)
@@ -592,7 +613,7 @@ class Sender:
             centre, lay = self._before_click(win, want, name)
         except Abort as e:
             # the box was empty before our paste: whatever is in it now is our text. Take it out again so it does not
-            # stay as a draft and block the next job (user_typing / input_busy).
+            # stay as a draft for the next job to clean up.
             if e.code != 'paste_failed':
                 e.note = self._note_undo(e.note, self._undo_paste(win, want))
             raise
