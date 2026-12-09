@@ -141,7 +141,10 @@ def ingest(K):
     save_contacts(out, crows)
     backfill = kv_get('res_version') != RES_VERSION   # rows stored before media refs existed
     last = {r['chat']: r['last_local'] for r in out.execute('select chat, last_local from chats')}
+    shard_last = {(r['chat'], r['shard']): r['last_local'] for r in out.execute('select chat, shard, last_local from chat_shards')}
     for path in sorted(glob.glob(store + '/message/message_[0-9]*.db')):
+        m_sh = re.search(r'message_(\d+)\.db$', os.path.basename(path))
+        shard = int(m_sh.group(1)) if m_sh else 0
         k = K.key_for(path)
         if k is None:
             STATE['error'] = '密钥未就绪或已失效，等待自动获取（保持微信登录状态）'
@@ -159,11 +162,11 @@ def ingest(K):
                 if t not in tables or SKIP.match(chat):
                     continue
                 grp = chat.endswith('@chatroom')
-                lo = last.get(chat, 0)
+                lo = shard_last.get((chat, shard), last.get(chat, 0) if shard == 0 else 0)
                 if backfill and lo:
                     old = m.execute(f'select local_id, local_type, message_content, packed_info_data from {t} '
                                     f'where local_id <= ? and (local_type & 4294967295) in (3, 43, 49)', (lo,)).fetchall()
-                    fill = [(r, tx, chat, lid) for lid, lt, content, pk in old
+                    fill = [(r, tx, chat, (shard << 32) | lid) for lid, lt, content, pk in old
                             for _, tx, r in [render(lt or 0, content, grp, pk)] if r and r != 'voice']
                     out.executemany('update msgs set res=?, text=? where chat=? and local_id=? and res is null', fill)
                 if lo:
@@ -173,14 +176,14 @@ def ingest(K):
                                     f'where local_id > ? and local_id <= ? and (local_type & 4294967295) = 49 '
                                     f'and create_time > ?', (lo - RESCAN, lo, int(time.time()) - 86400)).fetchall()
                     out.executemany('update msgs set text=?, res=? where chat=? and local_id=? and (text is not ? or res is not ?)',
-                                    [(tx, r, chat, lid, tx, r) for lid, lt, content, pk in upd
+                                    [(tx, r, chat, (shard << 32) | lid, tx, r) for lid, lt, content, pk in upd
                                      for _, tx, r in [render(lt or 0, content, grp, pk)]])
                 if lo:
                     vs = m.execute(f'select local_id, local_type, message_content, packed_info_data from {t} '
                                    f'where local_id <= ? and (local_type & 4294967295) = 34', (lo,)).fetchall()
                     out.executemany('update msgs set text=?, res=? where chat=? and local_id=? and '
                                     '(text is not ? or res is not ?)',
-                                    [(tx, f'voice:{lid}', chat, lid, tx, f'voice:{lid}')
+                                    [(tx, f'voice:{lid}', chat, (shard << 32) | lid, tx, f'voice:{lid}')
                                      for lid, lt, content, pk in vs for tx in [render(lt or 0, content, grp, pk)[1]]])
                 rows = m.execute(f'select local_id, server_id, local_type, real_sender_id, create_time, message_content, '
                                  f'packed_info_data from {t} where local_id > ? order by local_id', (lo,)).fetchall()
@@ -192,14 +195,19 @@ def ingest(K):
                     if res == 'voice':
                         res = f'voice:{lid}'
                     sender = ids.get(rs) or who or (chat if not grp else '?')
-                    batch.append((chat, lid, sid, ts, (lt or 0) & 0xFFFFFFFF, names.get(sender, sender), text, res))
+                    batch.append((chat, (shard << 32) | lid, sid, ts, (lt or 0) & 0xFFFFFFFF, names.get(sender, sender), text, res))
                 out.executemany('insert or ignore into msgs(chat, local_id, server_id, ts, type, sender, text, res) '
                                 'values(?,?,?,?,?,?,?,?)', batch)
                 hi = rows[-1][0]
                 out.execute('insert into chats(chat, name, last_local) values(?,?,?) on conflict(chat) do update set '
                             'name=excluded.name, last_local=max(last_local, excluded.last_local)',
                             (chat, names.get(chat, chat), hi))
-                last[chat] = hi
+                out.execute('insert into chat_shards(chat, shard, last_local) values(?,?,?) on conflict(chat, shard) '
+                            'do update set last_local=max(last_local, excluded.last_local)',
+                            (chat, shard, hi))
+                shard_last[(chat, shard)] = hi
+                if shard == 0:
+                    last[chat] = hi
                 new += len(batch)
             # refresh chat display names
             for chat in ids.values():
