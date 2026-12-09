@@ -769,12 +769,26 @@ try:
     c.close()
     page = urllib.request.urlopen(B + '/').read().decode()
     check('home page lists the send record', 'id="sendq"' in page and '已发出' in page)
+    check('home: all sent -> folded one-line summary (details, closed) with 清空', '<details class="drafts sendq" id="sendq">' in page
+          and '最近发出 1 条' in page and '<details class="drafts sendq" id="sendq" open' not in page and 'action="/wx/sendq/clear"' in page)
+    c2 = sendq.conn(); fid = c2.execute("insert into send_queue(chat, chat_name, text, via, state, created, error, note) "
+                                        "values('wxid_b','程思哲','x','page','failed',?,'popup','未发出测试')", (time.time(),)).lastrowid
+    c2.commit(); c2.close()
+    page = urllib.request.urlopen(B + '/').read().decode()
+    check('home: a failed job -> block shown open, not folded', '<details class="drafts sendq"' not in page and '<div class="drafts" id="sendq"' in page
+          and '未发出测试' in page)
+    sendq.dismiss(fid)
+    check('CSS: inputs and textareas 16px sans-serif (no iOS zoom), touch-action, no sideways scroll',
+          'textarea{width:100%;font:16px/1.45 -apple-system' in pages.CSS and 'input,select{width:100%;font:16px/1.45' in pages.CSS
+          and 'touch-action:manipulation' in pages.CSS and 'overflow-x:clip' in pages.CSS and 'viewport-fit=cover' in page)
+    check('CSS: sticky top bar and sticky compose bar with safe areas', '.top{' in pages.CSS and 'position:sticky;top:0' in pages.CSS
+          and 'position:sticky;bottom:0' in pages.CSS and 'env(safe-area-inset-bottom)' in pages.CSS and 'env(safe-area-inset-top)' in pages.CSS)
     # ---- compose box on the WeChat chat page: straight into the queue (the user typed it), status shown live
     import re as _re
     h = urllib.request.urlopen(B + '/chat?c=wxid_b').read().decode()
     nn = _re.search(r'name="n" value="([0-9a-f]+)"', h)
     check('WeChat chat page has the compose box and the send status block', 'action="/chat/send"' in h and nn and 'id="sendqbox"' in h
-          and 'placeholder="发给 程思哲"' in h and '核对会话标题' in h)
+          and 'placeholder="发给 程思哲"' in h and '核对会话标题' in h and 'rows="1"' in h)
     before = len(sendq.recent(None, 50))
     code, body = form('/chat/send', c='wxid_b', text='网页直接发的\r\n两行', n=nn.group(1))
     jobs = sendq.recent('wxid_b', 50)

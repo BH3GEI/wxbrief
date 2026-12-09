@@ -29,11 +29,11 @@ def drafts_html(drafts):
         elif wx_can_send() and sendq.may_send(d['chat']):
             send = (f'<form class="inline two send" method="post" action="/wx/send">{hid}'
                     f'<button class="pri" data-ask="再点一次：用微信发给 {e(d["chat_name"])}">发送</button></form>')
-        elif wx_can_send():
-            send = '<span class="sub" style="margin-right:6px">不在可发送白名单，只能复制</span>'
         else:
             send = ''
-        out.append(f'<div class="draft"><div class="sub">给 {e(d["chat_name"])}</div>'
+        locked = not tg.is_tg(d['chat']) and wx_can_send() and not sendq.may_send(d['chat'])
+        out.append(f'<div class="draft"><div class="sub">给 {e(d["chat_name"])}'
+                   + (' · 不在可发送白名单，只能复制' if locked else '') + '</div>'
                    f'<div class="db">{e(d["body"])}</div>'
                    f'<form class="edit" method="post" action="/drafts/edit" hidden>{hid}</form>'
                    + (f'<div class="sub">{e(d["note"])}</div>' if d['note'] else '') +
@@ -61,9 +61,16 @@ def sendq_html(chat=None):
     live = any(j['status'] in ('queued', 'sending') or (j['status'] == 'uncertain' and j['created'] > time.time() - sendq.LATE_SECS - 120)
                for j in jobs)
     hc = f'<input type="hidden" name="chat" value="{html.escape(chat, quote=True)}">' if chat else ''
-    clear = ('<form class="inline" method="post" action="/wx/sendq/clear" style="float:right">' + hc +
+    clear = ('<form class="inline" method="post" action="/wx/sendq/clear">' + hc +
              '<button type="submit">清空已结束</button></form>') if any(j['status'] in sendq.FINAL for j in jobs) else ''
-    out = [f'<div class="drafts" id="sendq"{" data-live=1" if live else ""}><h4 class="dh">微信发送 <span class="sub">最近 24 小时</span>{clear}</h4>']
+    # home page, everything went out: one folded line (a <details>, works without JS); anything else opens it
+    folded = chat is None and all(j['status'] == 'sent' for j in jobs)
+    if folded:
+        out = ['<details class="drafts sendq" id="sendq"><summary><span>微信发送 · 最近发出 '
+               f'{len(jobs)} 条 <span class="sub more"></span></span>'
+               '<form class="inline" method="post" action="/wx/sendq/clear"><button type="submit">清空</button></form></summary>']
+    else:
+        out = [f'<div class="drafts" id="sendq"{" data-live=1" if live else ""}><h4 class="dh">微信发送 <span class="sub">最近 24 小时</span>{clear}</h4>']
     for j in jobs:
         st = SENDQ_TEXT.get(j['status'], j['status'])
         if j['status'] == 'queued':
@@ -79,7 +86,7 @@ def sendq_html(chat=None):
                    f'{VIA_TEXT.get(j["via"], "你确认的")}</div>'
                    f'<div><b{cls}>{st}</b>{shot}</div>'
                    + (f'<div class="sub">{html.escape(j["note"])}</div>' if j.get('note') else '') + '</div>')
-    return ''.join(out) + '</div>'
+    return ''.join(out) + ('</details>' if folded else '</div>')
 
 def can_compose(cid):
     """Chats the compose box is shown on: WeChat chats when this machine can send, Telegram chats the user has
@@ -118,10 +125,11 @@ def compose_html(cid, name):
         return ''
     e = html.escape
     how = '立即发出' if tg.is_tg(cid) else '进入微信发送队列，核对会话标题后发出'
-    return (f'<form class="compose" method="post" action="/chat/send" onsubmit="return wxbCompose(this)">'
+    return (f'<form class="compose" method="post" action="/chat/send" onsubmit="return wxbCompose(this)" title="{how}">'
             f'<input type="hidden" name="c" value="{e(cid, quote=True)}"><input type="hidden" name="n" value="{secrets.token_hex(8)}">'
-            f'<textarea name="text" rows="3" maxlength="{4096 if tg.is_tg(cid) else sendq.MAX_TEXT}" placeholder="发给 {e(name, quote=True)}" required></textarea>'
-            f'<div class="da"><button class="pri">发送</button> <span class="sub">{how}</span></div></form>'
+            f'<textarea name="text" rows="1" maxlength="{4096 if tg.is_tg(cid) else sendq.MAX_TEXT}" placeholder="发给 {e(name, quote=True)}"'
+            f' aria-label="发给 {e(name, quote=True)}（{how}）" required></textarea>'
+            f'<button class="pri">发送</button></form>'
             + COMPOSE_JS)
 
 COMPOSE_JS = '<script>' + _asset('compose.js') + '</script>'
@@ -138,7 +146,7 @@ LOAD_HTML = _asset('loading.html')
 
 def page(title, body, auto=''):
     js = AUTO_JS.replace('__QUERY__', auto) if auto else ''
-    return (f'<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+    return (f'<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">'
             f'<title>{html.escape(title)}</title><style>{CSS}</style></head><body><main>{body}{js}</main>{LOAD_HTML}</body></html>')
 
 def fmt(ts):
@@ -512,7 +520,7 @@ def keys_page(base, new_id=None):
             f'<div class="tabbar"><button type="button" class="tab2 on" onclick="pick(this,\'all\')">全部</button>'
             f'<button type="button" class="tab2" onclick="pick(this,\'wechat\')">微信</button>'
             f'<button type="button" class="tab2" onclick="pick(this,\'telegram\')">Telegram</button></div>'
-            + ''.join(f'<textarea rows="8" readonly data-w="{w}"{" autofocus" if new and w == "all" else ""}'
+            + ''.join(f'<textarea class="mono" rows="8" readonly data-w="{w}"{" autofocus" if new and w == "all" else ""}'
                       f'{"" if w == "all" else " hidden"}>{e(agent_line(base, k["key"], w))}</textarea>'
                       for w in ('all', 'wechat', 'telegram')) +
             f'<button class="pri" type="button" onclick="cp(this,0)">复制给 agent 的说明</button>'
