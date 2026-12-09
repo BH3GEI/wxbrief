@@ -289,7 +289,7 @@ def make_handler(K):
                 if u.path not in ('/keys/create', '/keys/revoke', '/keys/reset', '/drafts/dismiss', '/drafts/edit', '/capture/start', '/capture/cancel',
                                   '/tg/config', '/tg/login', '/tg/password', '/tg/logout', '/tg/send', '/refresh',
                                   '/bots/config', '/bots/setup', '/proxy/config', '/tg/allow', '/wx/send', '/wx/allow', '/chat/send',
-                                  '/wx/sendq/dismiss', '/wx/sendq/clear'):
+                                  '/wx/sendq/dismiss', '/wx/sendq/clear', '/wx/sendable'):
                     return self.send('not found', 404, 'text/plain')
                 # CSRF guard. Some webviews send neither header; the Lazycat login cookie is what really gates this.
                 origin = self.headers.get('Origin') or self.headers.get('Referer') or ''
@@ -340,10 +340,19 @@ def make_handler(K):
                         cur = [x for x in cur if x != rm]; log('allowlist: removed', rm)
                     ctx.TGS.set_allowed(cur)
                     return self.redirect('/settings#allow')
+                if u.path == '/wx/sendable':
+                    cur = sendq.sendable()
+                    add, rm = f.get('add', [''])[0].strip(), f.get('del', [''])[0].strip()
+                    if add and not tg.is_tg(add):
+                        cur.append(add); log('wechat sendable list: added', add)
+                    if rm:
+                        cur = [x for x in cur if x != rm]; log('wechat sendable list: removed', rm)
+                    sendq.set_sendable(cur)
+                    return self.redirect('/settings#wxallow')
                 if u.path == '/wx/allow':
                     cur = sendq.allowed()
                     add, rm = f.get('add', [''])[0].strip(), f.get('del', [''])[0].strip()
-                    if add and not tg.is_tg(add):
+                    if add and not tg.is_tg(add) and sendq.may_send(add):
                         cur.append(add); log('wechat allowlist: added', add)
                     if rm:
                         cur = [x for x in cur if x != rm]; log('wechat allowlist: removed', rm)
@@ -394,6 +403,9 @@ def make_handler(K):
                     d = draft_get(int(f.get('id', ['0'])[0] or 0))
                     if not d or d['hidden'] or tg.is_tg(d['chat']):
                         return self.redirect('/')
+                    if not sendq.may_send(d['chat']):
+                        log('wxsend: draft', d['id'], 'refused, chat not in the sendable list')
+                        return self.send(page('没有发送', f'<p class="err">{html.escape(sendq.NOT_SENDABLE)}。</p><p><a class="file" href="/">← 回到微信</a></p>'), 403)
                     try:
                         job = wx_enqueue(d['chat'], d['body'], 'approved', d['id'])
                     except sendq.QueueError as e:

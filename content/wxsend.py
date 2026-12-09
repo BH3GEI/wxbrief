@@ -336,8 +336,9 @@ def _desc(w):
 
 # ---------------- one job ----------------
 class Sender:
-    def __init__(self, gui, ocr=tesseract, sleep=None, log=print, shots=None):
+    def __init__(self, gui, ocr=tesseract, sleep=None, log=print, shots=None, may_send=None):
         self.g, self.ocr, self.log = gui, ocr, log
+        self.may_send = may_send or sendq.may_send
         self.sleep = sleep or (lambda s: gui.pump(s))
         self.shots = shots or sendq.SHOTS
 
@@ -572,6 +573,10 @@ class Sender:
     def run(self, job, before_send=None, dry=False):
         """Returns ('submitted', ts_before, note, shot) or ('checked', ...) for a dry run. Raises Abort."""
         name, text = job['chat_name'] or '', job['text']
+        if not self.may_send(job.get('chat')):
+            # the last line of the whitelist: no window is looked at, nothing is searched or opened
+            self.log('sender: refused, not in the sendable list:', job.get('chat'))
+            raise Abort('not_sendable', '已拒绝：' + sendq.NOT_SENDABLE + '，没有发送')
         want = norm_name(name)
         win = self._win()
         img, lay = self.open_chat(win, name)
@@ -643,6 +648,11 @@ def _one(log, connect, paused):
     if not job:
         time.sleep(1); return
     log('sender: job', job['id'], 'to', job['chat'])
+    if not sendq.may_send(job['chat']):
+        # refused before connecting to the display at all
+        log('sender: job', job['id'], 'refused: not in the sendable list')
+        sendq.fail(job['id'], 'not_sendable', '已拒绝：' + sendq.NOT_SENDABLE + '，没有发送')
+        return
     g = None
     phase = {}
     try:
@@ -679,14 +689,16 @@ def _one(log, connect, paused):
 
 
 def main():
-    """Command line, inside the capture container only: python3 wxsend.py --dry-run <chat name>
-    opens the chat and checks the title and the input box; never types or sends anything."""
+    """Command line, inside the capture container only: python3 wxsend.py --dry-run <chat id> <chat name>
+    opens the chat (only one in the sendable list) and checks the title and the input box; never types or sends."""
     import wxgui
-    if len(sys.argv) >= 3 and sys.argv[1] == '--dry-run':
+    if len(sys.argv) >= 4 and sys.argv[1] == '--dry-run':
+        if not sendq.may_send(sys.argv[2]):
+            print('ABORT not_sendable', sendq.NOT_SENDABLE); return
         g = wxgui.X()
         try:
             s = Sender(g)
-            print(s.run({'id': 0, 'chat_name': sys.argv[2], 'text': ''}, dry=True))
+            print(s.run({'id': 0, 'chat': sys.argv[2], 'chat_name': sys.argv[3], 'text': ''}, dry=True))
         except Abort as e:
             print('ABORT', e.code, e.note)
         finally:

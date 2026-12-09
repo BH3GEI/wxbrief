@@ -65,7 +65,10 @@ def _norm(t):
     return '\n'.join(line.rstrip() for line in (t or '').replace('\r\n', '\n').replace('\r', '\n').strip().split('\n'))
 
 
-# ---------------- the allowlist (WeChat chats agents may send to without approval) ----------------
+# ---------------- the two lists ----------------
+# sendable: the only WeChat chats brief will ever send to (picked by the user on the settings page, empty by default).
+#   Anything else is refused at every step: queueing, claiming, and in the sender before it touches the window.
+# allow:    the subset agents may send to without the user's click (POST /api/send goes straight to the queue).
 def config():
     try:
         with open(CFG) as f:
@@ -75,17 +78,55 @@ def config():
         return {}
 
 
+def _list(c, k):
+    v = c.get(k, [])
+    return [x for x in v if isinstance(x, str) and x and not x.startswith('tg')] if isinstance(v, list) else []
+
+
+def sendable():
+    """WeChat chats that may be sent to at all."""
+    return _list(config(), 'sendable')
+
+
+def may_send(chat):
+    return bool(chat) and chat in sendable()
+
+
 def allowed():
-    return [x for x in config().get('allow', []) if isinstance(x, str) and x and not x.startswith('tg')]
-
-
-def set_allowed(chats):
+    """WeChat chats agents may send to without approval: only those also in sendable."""
     c = config()
-    c['allow'] = list(dict.fromkeys(x for x in chats if isinstance(x, str) and x and not x.startswith('tg')))
+    ok = set(_list(c, 'sendable'))
+    return [x for x in _list(c, 'allow') if x in ok]
+
+
+def _save(c):
     tmp = CFG + '.tmp'
     with open(tmp, 'w') as f:
         json.dump(c, f)
     os.replace(tmp, CFG)
+
+
+def _clean(chats):
+    return list(dict.fromkeys(x for x in chats if isinstance(x, str) and x and not x.startswith('tg')))
+
+
+def set_sendable(chats):
+    """A chat taken out of sendable also leaves the no-approval list."""
+    c = config()
+    c['sendable'] = _clean(chats)
+    c['allow'] = [x for x in _list(c, 'allow') if x in c['sendable']]
+    _save(c)
+
+
+def set_allowed(chats):
+    """Only chats already in sendable can be added."""
+    c = config()
+    ok = set(_list(c, 'sendable'))
+    c['allow'] = [x for x in _clean(chats) if x in ok]
+    _save(c)
+
+
+NOT_SENDABLE = '这个微信会话不在「微信可发送白名单」里，brief 不会去搜索、打开或发送它（在设置页由用户加入后才可发送）'
 
 
 def sender_alive():
@@ -128,6 +169,8 @@ def enqueue(chat, chat_name, text, via, draft_id=None, id_floor=0, now=None):
         raise QueueError('empty', '内容是空的')
     if len(text) > MAX_TEXT:
         raise QueueError('too_long', f'微信代发一条最多 {MAX_TEXT} 字')
+    if not may_send(chat):
+        raise QueueError('not_sendable', NOT_SENDABLE, 403)
     c = conn()
     try:
         c.execute('begin immediate')
@@ -260,10 +303,17 @@ def claim(now=None):
         if c.execute("select 1 from send_queue where state='sending'").fetchone():
             c.commit()
             return None
-        r = c.execute("select * from send_queue where state='queued' order by id limit 1").fetchone()
-        if not r:
-            c.commit()
-            return None
+        ok = set(sendable())
+        while True:
+            r = c.execute("select * from send_queue where state='queued' order by id limit 1").fetchone()
+            if not r:
+                c.commit()
+                return None
+            if r['chat'] in ok:
+                break
+            # queued before the chat left the list (or written by something else): refused, never sent
+            c.execute("update send_queue set state='failed', error='not_sendable', note=?, finished=? where id=?",
+                      ('已拒绝：' + NOT_SENDABLE + '，没有发送', now, r['id']))
         c.execute("update send_queue set state='sending', phase='gui', started=? where id=?", (now, r['id']))
         c.commit()
         return dict(r)

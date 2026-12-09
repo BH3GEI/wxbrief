@@ -213,7 +213,8 @@ class FakeWeChat:
 
 
 def sender(f):
-    return wxsend.Sender(f, ocr=f.ocr, sleep=lambda s: None, log=lambda *a: None, shots=TMP + '/shots')
+    # the on-screen checks below are about the window; the sendable list has its own tests further down
+    return wxsend.Sender(f, ocr=f.ocr, sleep=lambda s: None, log=lambda *a: None, shots=TMP + '/shots', may_send=lambda c: True)
 
 
 def run(f, name, text='你好，测试', dry=False):
@@ -430,7 +431,7 @@ try:
     logs = []
     try:
         r = wxsend.Sender(f, ocr=f.ocr, sleep=lambda s: None, log=lambda *a: logs.append(' '.join(map(str, a))),
-                          shots=TMP + '/shots').run({'id': 1, 'chat_name': '程思哲', 'text': '哈哈'})
+                          shots=TMP + '/shots', may_send=lambda c: True).run({'id': 1, 'chat_name': '程思哲', 'text': '哈哈'})
     except wxsend.Abort as e:
         r = ('abort', e.code, e.note)
     check('sticker suggestion popup near the input box: sent', r[0] == 'submitted' and f.sent == [('程思哲', '哈哈')], r)
@@ -485,6 +486,66 @@ try:
     check('a big green area is not a button', wxsend.send_button(wxgui.Image(W, H, bytes(px)), wxsend.Layout(f.image(1))) is None)
 
     check('emoji-only name refused', run(FakeWeChat(), '🍀🍀')[:2] == ('abort', 'bad_name'))
+
+    # ---- the sendable list: the only chats brief will send to
+    SENDABLE = ['wxid_a', 'wxid_b', 'wxid_c', 'wxid_x', 'wxid_y', 'filehelper']
+    check('sendable list empty by default', sendq.sendable() == [] and sendq.allowed() == [])
+    try:
+        sendq.enqueue('wxid_a', '小王', '名单外', 'approved'); check('enqueue outside the list refused (403)', False)
+    except sendq.QueueError as e:
+        check('enqueue outside the list refused (403)', e.status == 403 and e.code == 'not_sendable')
+    sendq.set_allowed(['wxid_a'])
+    check('no-approval list only takes sendable chats', sendq.allowed() == [])
+    sendq.set_sendable(SENDABLE); sendq.set_allowed(['wxid_a', 'wxid_zz'])
+    check('no-approval list: subset of sendable', sendq.allowed() == ['wxid_a'])
+    sendq.set_sendable([x for x in SENDABLE if x != 'wxid_a'])
+    check('removed from sendable: also leaves the no-approval list', sendq.allowed() == [] and not sendq.may_send('wxid_a'))
+    sendq.set_sendable(SENDABLE); sendq.set_allowed([])
+    for t in ('tg:me', '', None):
+        check(f'may_send({t!r}) is False', not sendq.may_send(t))
+
+    # a job for a chat outside the list that reached the queue anyway (written straight into the database, or queued
+    # before the chat was removed): refused at claim and by the sender, with no GUI call at all
+    class NoGui:
+        calls = []
+        def __getattr__(self, name):
+            NoGui.calls.append(name)
+            raise AssertionError('GUI touched: ' + name)
+    try:
+        r = wxsend.Sender(NoGui(), ocr=lambda i: '', sleep=lambda s: None, log=lambda *a: None).run(
+            {'id': 9, 'chat': 'wxid_evil', 'chat_name': '外人', 'text': 'x'})
+    except wxsend.Abort as e:
+        r = ('abort', e.code, e.note)
+    check('sender: job outside the list refused before any GUI call', r[:2] == ('abort', 'not_sendable') and NoGui.calls == [], (r, NoGui.calls))
+    try:
+        r = wxsend.Sender(NoGui(), ocr=lambda i: '', sleep=lambda s: None, log=lambda *a: None).run(
+            {'id': 9, 'chat_name': '无会话ID', 'text': 'x'})
+    except wxsend.Abort as e:
+        r = ('abort', e.code, e.note)
+    check('sender: job without a chat id refused', r[:2] == ('abort', 'not_sendable') and NoGui.calls == [], r)
+    c = sendq.conn()
+    dirty = c.execute("insert into send_queue(chat, chat_name, text, via, created) values('wxid_evil','外人','脏任务','approved',?)",
+                      (time.time(),)).lastrowid
+    c.commit(); c.close()
+    check('claim: dirty job refused (failed, not_sendable), nothing handed out', sendq.claim() is None
+          and sendq.get(dirty)['status'] == 'failed' and sendq.get(dirty)['error'] == 'not_sendable', sendq.get(dirty))
+    c = sendq.conn()
+    dirty2 = c.execute("insert into send_queue(chat, chat_name, text, via, created) values('wxid_evil','外人','脏任务2','approved',?)",
+                       (time.time(),)).lastrowid
+    c.execute("update send_queue set state='sending', phase='gui' where id=?", (dirty2,))   # as if claimed by an older build
+    c.commit(); c.close()
+    connects = []
+    real_cool = sendq.COOLDOWN; sendq.COOLDOWN = 0
+    # hand _one the dirty job as if claim() had returned it
+    real_claim = sendq.claim
+    sendq.claim = lambda now=None: dict(sendq.conn().execute('select * from send_queue where id=?', (dirty2,)).fetchone())
+    try:
+        wxsend._one(lambda *a: None, lambda: connects.append(1) or NoGui(), lambda: False)
+    finally:
+        sendq.claim = real_claim; sendq.COOLDOWN = real_cool
+    check('sender loop: dirty job refused before connecting to the display', connects == [] and NoGui.calls == []
+          and sendq.get(dirty2)['status'] == 'failed' and sendq.get(dirty2)['error'] == 'not_sendable', (connects, sendq.get(dirty2)))
+    os.remove(sendq.PATH)
 
     # ---- the queue
     t0 = 1_000_000.0
@@ -590,7 +651,7 @@ try:
     ctx.init_store(); ctx.APIKEYS = apikeys.ApiKeys(); ctx.IK = IKs
     ctx.TGS = tg.Service(TMP, ctx.db, ctx.log, adapter=Fake())
     c = ctx.db()
-    c.execute("insert into chats(chat,name,last_local) values('wxid_a','小王',1), ('wxid_b','程思哲',1), ('wxid_c','重名',1), ('wxid_d','重 名',1)")
+    c.execute("insert into chats(chat,name,last_local) values('wxid_a','小王',1), ('wxid_b','程思哲',1), ('wxid_c','重名',1), ('wxid_d','重 名',1), ('wxid_e','外人',1)")
     c.execute("insert into msgs(chat,local_id,ts,type,sender,text) values('wxid_b',1,?,1,'程思哲','在吗')", (int(time.time()),))
     c.commit(); c.close()
     key = ctx.APIKEYS.create('测试')['key']
@@ -669,7 +730,7 @@ try:
     form('/wx/allow', add='wxid_a')
     check('allowlist saved', sendq.allowed() == ['wxid_a'])
     s = urllib.request.urlopen(B + '/settings').read().decode()
-    check('settings shows the WeChat allowlist', '微信直接发送白名单' in s and 'wxid_a' in s)
+    check('settings shows the sendable list and the no-approval list', '微信可发送白名单' in s and '免确认直发' in s and 'wxid_a' in s)
     code, r = call('/api/send', 'POST', {'chat': 'wxid_a', 'text': '直发'})
     check('allowlisted: queued at once with job_id and position', code == 200 and r['status'] == 'queued' and r['job_id'] and r['position'] == 2, (code, r))
     jid = r['job_id']
@@ -728,7 +789,7 @@ try:
     code, body = form('/chat/send', c='wxid_c', text='重名', n='other2')
     check('compose: ambiguous chat name refused (409)', code == 409 and '重名' in body)
     code, body = form('/chat/send', c='wxid_zz', text='x', n='other3')
-    check('compose: unknown chat refused', code == 404)
+    check('compose: unknown chat refused', code in (403, 404))
     frag = urllib.request.urlopen(B + '/wx/sendq?c=wxid_b').read().decode()
     check('status fragment: the job, live while queued', 'data-live=1' in frag and '排队中' in frag and '网页直接发' in frag, frag[:300])
     jid2 = jobs[0]['job_id']
@@ -751,6 +812,51 @@ try:
     code, body = form('/wx/sendq/clear')
     page = urllib.request.urlopen(B + '/').read().decode()
     check('clear all finished: the home page block is gone', code == 303 and 'id="sendq"' not in page and len(call('/api/send_status')[1]) > 0)
+    # ---- outside the sendable list: no way to send from the API or the page
+    n0 = len(sendq.recent(None, 100))
+    code, r = call('/api/send', 'POST', {'chat': 'wxid_e', 'text': '给外人'})
+    check('/api/send outside the list: draft only, no job', code == 200 and r['status'] == 'draft_only' and r['error'] == 'not_sendable'
+          and r['draft_id'] and 'job_id' not in r and len(sendq.recent(None, 100)) == n0, (code, r))
+    ed = r['draft_id']
+    home = urllib.request.urlopen(B + '/').read().decode()
+    card = home[home.index('给外人') - 600:home.index('给外人') + 900] if '给外人' in home else ''
+    check('its draft card: copy / edit / ignore, no 发送 button', card and 'action="/wx/send"' not in card.split('给外人')[1][:700]
+          and '不在可发送白名单' in card and 'cpdraft' in card, card[:400])
+    code, body = form('/wx/send', id=str(ed), v=api.draft_version('给外人'))
+    check('POST /wx/send for it: 403, nothing queued, draft kept', code == 403 and len(sendq.recent(None, 100)) == n0
+          and not api.draft_get(ed)['hidden'], (code, body[:200]))
+    h = urllib.request.urlopen(B + '/chat?c=wxid_e').read().decode()
+    check('chat page outside the list: no compose box', 'action="/chat/send"' not in h)
+    code, body = form('/chat/send', c='wxid_e', text='硬发', n='lock1')
+    check('POST /chat/send outside the list: 403, nothing queued', code == 403 and len(sendq.recent(None, 100)) == n0)
+    try:
+        api.wx_enqueue('wxid_e', '直接调用', 'page'); check('wx_enqueue outside the list: 403', False)
+    except sendq.QueueError as e:
+        check('wx_enqueue outside the list: 403', e.status == 403 and e.code == 'not_sendable')
+    form('/wx/allow', add='wxid_e')
+    check('cannot add a chat to the no-approval list unless it is sendable', 'wxid_e' not in sendq.allowed())
+    # settings: add and remove on the sendable list
+    form('/wx/sendable', add='wxid_e')
+    check('settings: added to the sendable list', sendq.may_send('wxid_e'))
+    h = urllib.request.urlopen(B + '/chat?c=wxid_e').read().decode()
+    check('now sendable: compose box shown', 'action="/chat/send"' in h)
+    code, body = form('/wx/send', id=str(ed), v=api.draft_version('给外人'))
+    check('now sendable: the draft can be approved and is queued', code == 303 and len(sendq.recent(None, 100)) == n0 + 1)
+    form('/wx/allow', add='wxid_e')
+    check('now sendable: can join the no-approval list', 'wxid_e' in sendq.allowed())
+    form('/wx/sendable', **{'del': 'wxid_e'})
+    check('settings: removed from sendable (and from no-approval)', not sendq.may_send('wxid_e') and 'wxid_e' not in sendq.allowed())
+    req = urllib.request.Request(B + '/wx/sendable', data=urllib.parse.urlencode({'add': 'wxid_e'}).encode(),
+                                 headers={'Origin': 'https://evil.example'}, method='POST')
+    try:
+        urllib.request.urlopen(req); check('sendable list change from another origin refused (CSRF)', False)
+    except urllib.error.HTTPError as e:
+        check('sendable list change from another origin refused (CSRF)', e.code == 403 and not sendq.may_send('wxid_e'))
+    form('/wx/sendable', add='tg:me')
+    check('Telegram chats never enter the WeChat list', 'tg:me' not in sendq.sendable())
+    code, r = call('/api/send', 'POST', {'chat': 'tg:me', 'text': 'tg 照常'})
+    check('Telegram takes its own path, untouched by the WeChat list (here: Telegram not configured)',
+          r.get('error') not in ('not_sendable',) and r.get('status') != 'draft_only' and 'WeChat' not in json.dumps(r), (code, r))
     os.remove(sendq.ALIVE)
     real_lazy = api.runenv.LAZYCAT; api.runenv.LAZYCAT = False
     h = urllib.request.urlopen(B + '/chat?c=wxid_b').read().decode()

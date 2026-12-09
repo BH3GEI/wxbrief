@@ -26,9 +26,11 @@ def drafts_html(drafts):
         if tg.is_tg(d['chat']):
             send = (f'<form class="inline two send" method="post" action="/tg/send">{hid}'
                     f'<button class="pri" data-ask="再点一次：发给 {e(d["chat_name"])}">发送</button></form>')
-        elif wx_can_send():
+        elif wx_can_send() and sendq.may_send(d['chat']):
             send = (f'<form class="inline two send" method="post" action="/wx/send">{hid}'
                     f'<button class="pri" data-ask="再点一次：用微信发给 {e(d["chat_name"])}">发送</button></form>')
+        elif wx_can_send():
+            send = '<span class="sub" style="margin-right:6px">不在可发送白名单，只能复制</span>'
         else:
             send = ''
         out.append(f'<div class="draft"><div class="sub">给 {e(d["chat_name"])}</div>'
@@ -92,7 +94,7 @@ def can_compose(cid):
             return bool(c.execute('select 1 from tg_dialogs where chat=?', (cid,)).fetchone())
         finally:
             c.close()
-    return wx_can_send()
+    return wx_can_send() and sendq.may_send(cid)
 
 COMPOSE_NONCES = {}                 # nonce -> time used: a form submitted twice (double tap, resend) sends once
 
@@ -632,11 +634,12 @@ def settings_page(K):
     return page('设置', ''.join(out) + TWO_JS)
 
 def wx_allow_settings():
-    """WeChat chats agents may send to without approval. Only where a sender exists (Lazycat)."""
+    """The WeChat sendable list (the only chats brief sends to) and, within it, the no-approval list for agents.
+    Only where a sender exists (Lazycat)."""
     if not wx_can_send():
         return ''
     e = html.escape
-    allow = sendq.allowed()
+    able, allow = sendq.sendable(), sendq.allowed()
     c = db()
     try:
         chats = c.execute("select c.chat, c.name from chats c left join (select chat, max(ts) t from msgs group by chat) m "
@@ -645,24 +648,41 @@ def wx_allow_settings():
         c.close()
     names = {r[0]: r[1] for r in chats}
     alive = sendq.sender_alive()
-    out = ['<div class="sec" id="wxallow"><h3>微信直接发送白名单</h3>',
-           '<p class="sub">名单里的微信会话，agent 用 /api/send 发消息会直接进入发送队列，不再进草稿等你确认；其余会话照旧要你点两次「发送」。'
-           '发送时会在云微信里打开会话，核对标题和输入框后点微信的「发送」按钮（从不按回车），再到微信库里确认发出。</p>',
+    def label(ch):
+        return f'<b>{e(names.get(ch) or ch)}</b> <span class="sub">{e(ch)}</span> '
+    out = ['<div class="sec" id="wxallow"><h3>微信可发送白名单</h3>',
+           '<p class="sub">brief 只会给这里的微信会话发消息。不在名单里的会话：网页上没有发送框和「发送」按钮，agent 的消息只成为可复制的草稿，'
+           '发送进程也不会在微信里搜索或打开它们。发送时在云微信里打开会话，核对标题和输入框后点微信的「发送」按钮（从不按回车），再到微信库里确认发出。</p>',
            f'<p class="sub">发送进程：{"在线" if alive else "<span class=err>离线</span>（队列会等它）"}</p>']
-    if allow:
+    if able:
         out.append('<ul>')
-        for ch in allow:
-            out.append(f'<li><b>{e(names.get(ch) or ch)}</b> <span class="sub">{e(ch)}</span> '
-                       f'<form class="inline" method="post" action="/wx/allow" style="display:inline"><input type="hidden" name="del" value="{e(ch)}">'
+        for ch in able:
+            out.append(f'<li>{label(ch)}{"<span class=sub>免确认直发</span> " if ch in allow else ""}'
+                       f'<form class="inline" method="post" action="/wx/sendable" style="display:inline"><input type="hidden" name="del" value="{e(ch)}">'
                        '<button class="del">移除</button></form></li>')
         out.append('</ul>')
     else:
-        out.append('<p>名单是空的。</p>')
+        out.append('<p>名单是空的：现在不会给任何微信会话发消息。</p>')
     opts = ''.join(f'<option value="{e(r[0])}">{e(r[1] or r[0])}{"（群）" if r[0].endswith("@chatroom") else ""}</option>'
-                   for r in chats if r[0] not in allow)
+                   for r in chats if r[0] not in able)
+    if opts:
+        out.append('<form class="two" method="post" action="/wx/sendable"><select name="add">' + opts + '</select>'
+                   '<button class="pri" data-ask="再点一次：允许从网页和经你确认后给它发微信">加入可发送白名单</button></form>')
+    out.append('<h3>免确认直发（agent）</h3>'
+               '<p class="sub">只能从上面的可发送白名单里选。名单里的会话，agent 用 /api/send 发消息会直接进入发送队列；'
+               '其余白名单会话照旧进草稿，等你点两次「发送」。</p>')
+    if allow:
+        out.append('<ul>')
+        for ch in allow:
+            out.append(f'<li>{label(ch)}<form class="inline" method="post" action="/wx/allow" style="display:inline">'
+                       f'<input type="hidden" name="del" value="{e(ch)}"><button class="del">移除</button></form></li>')
+        out.append('</ul>')
+    else:
+        out.append('<p>名单是空的：agent 发的微信都要你确认。</p>')
+    opts = ''.join(f'<option value="{e(ch)}">{e(names.get(ch) or ch)}</option>' for ch in able if ch not in allow)
     if opts:
         out.append('<form class="two" method="post" action="/wx/allow"><select name="add">' + opts + '</select>'
-                   '<button class="pri" data-ask="再点一次：以后 agent 可以不经确认直接用微信给它发消息">加入白名单</button></form>')
+                   '<button class="pri" data-ask="再点一次：以后 agent 可以不经确认直接用微信给它发消息">加入免确认直发</button></form>')
     out.append('</div>')
     return ''.join(out)
 
