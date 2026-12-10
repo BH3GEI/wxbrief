@@ -15,7 +15,7 @@ screenshot and the job stops before the final click when anything is off:
 
 A screenshot taken after the click is kept in VAR/sendshots until the worker confirms the message.
 """
-import os, re, shutil, subprocess, sys, tempfile, time, unicodedata
+import difflib, os, re, shutil, subprocess, sys, tempfile, time, unicodedata
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import sendq
@@ -42,6 +42,20 @@ def norm_name(s):
     """What a chat title is compared on: NFKC, letters/digits/CJK only (OCR drops emoji, spaces, punctuation)."""
     s = unicodedata.normalize('NFKC', s or '')
     return ''.join(ch for ch in s if ch.isalnum()).lower()
+
+
+def name_matches(got, want):
+    """Exact match on normalized names, or tolerate a 1-char OCR stroke misread on long names (>= 6 chars)."""
+    g, w = norm_name(got), norm_name(want)
+    if not g or not w:
+        return False
+    if g == w:
+        return True
+    if len(w) >= 6 and abs(len(g) - len(w)) <= 1:
+        diff = sum(1 for a, b in zip(g, w) if a != b) + abs(len(g) - len(w))
+        if diff <= 1 or (len(w) >= 10 and difflib.SequenceMatcher(None, g, w).ratio() >= 0.88):
+            return True
+    return False
 
 
 def title_name(ocr_text):
@@ -476,7 +490,7 @@ class Sender:
 
     def _title_ok(self, img, lay, want):
         got = self._read(img, lay.title_box)
-        return title_name(got) == want, got
+        return name_matches(title_name(got), want), got
 
     def save_shot(self, img, jid):
         try:
@@ -573,8 +587,8 @@ class Sender:
             row = frow
         else:
             reads = [first_line(self.ocr(pimg.crop(*b))) for b in row['lines']]
-            got = next((r for r in reads if norm_name(r) == want), reads[0])
-            if norm_name(got) != want:
+            got = next((r for r in reads if name_matches(r, want)), reads[0])
+            if not name_matches(got, want):
                 self._clear_search()
                 raise Abort('search_mismatch', f'搜索结果第一项是「{got}」，不是「{name}」，没有打开')
         # click exactly the row that was read: same popup, same pixels, nothing on top of it
