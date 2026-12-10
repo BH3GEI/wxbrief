@@ -392,6 +392,8 @@ def _ocr_tsv_lines(img):
 
 def _find_section_hit(img, want):
     """Scan a search popup for a Contacts/Group Chats section below Internet search results and return a click row."""
+    s = 0.5 if img.w < 460 else 1.0
+    # Crop past the avatar column (x >= sc(105)) for chat names, while keeping section headers at x >= sc(12)
     lines = _ocr_tsv_lines(img)
     in_chat_sec = False
     for yc, txt in lines:
@@ -403,7 +405,6 @@ def _find_section_hit(img, want):
             in_chat_sec = False
             continue
         if in_chat_sec and (name_matches(txt, want) or (len(want) >= 3 and want in nt)):
-            s = 0.5 if img.w < 460 else 1.0
             half = int(28 * s)
             return {'box': (int(24 * s), max(0, yc - half), img.w - int(24 * s), min(img.h, yc + half)),
                     'click': (img.w // 2, yc), 'height': half * 2}
@@ -647,16 +648,25 @@ class Sender:
                 frow = _find_section_hit(pimg, want)
                 if not frow and len(name) >= 4:
                     # Some WeChat builds bury un-saved group chats under Internet results for full queries;
-                    # retry with a 2-char prefix while still matching the FULL target name in Group Chats.
+                    # re-focus search box and retry with a 2-char prefix while still verifying the FULL target name.
+                    self.g.click(win, *lay.search_click); self.sleep(0.25)
                     self.g.set_clipboard(name[:2])
-                    self.g.key('ctrl', 'a'); self.sleep(0.2); self.g.key('ctrl', 'v'); self.sleep(1.2)
+                    self.g.key('ctrl', 'a'); self.sleep(0.2); self.g.key('ctrl', 'v'); self.sleep(1.3)
                     pop2 = self.g.popup(win)
                     if pop2:
                         try:
                             pimg2 = self.g.image(pop2)
-                            hit2 = _find_section_hit(pimg2, want)
-                            if hit2:
-                                pop, pimg, frow = pop2, pimg2, hit2
+                            r2 = popup_row(pimg2)
+                            if r2:
+                                h2 = norm_name(self.ocr(pimg2.crop(*r2['head'])))
+                                if h2 in CHAT_SECTIONS:
+                                    reads2 = [first_line(self.ocr(pimg2.crop(*b))) for b in r2['lines']]
+                                    if any(name_matches(x, want) for x in reads2):
+                                        pop, pimg, frow = pop2, pimg2, r2
+                            if not frow:
+                                hit2 = _find_section_hit(pimg2, want)
+                                if hit2:
+                                    pop, pimg, frow = pop2, pimg2, hit2
                         except XError:
                             pass
             if not frow:
