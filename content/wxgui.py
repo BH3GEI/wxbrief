@@ -34,7 +34,8 @@ def wechat_pid():
     for d in glob.glob('/proc/[0-9]*'):
         try:
             with open(d + '/cmdline', 'rb') as f:
-                if f.read().split(b'\0')[0].endswith(b'/usr/bin/wechat'):
+                cmd = f.read().split(b'\0')
+                if cmd[0].endswith((b'/usr/bin/wechat', b'/opt/wechat/wechat')) and not any(a.startswith(b'--type=') for a in cmd[1:]):
                     return int(d[6:])
         except (OSError, ValueError):
             pass
@@ -86,15 +87,24 @@ class X:
     def __init__(self, sock_path=None, cookie=None):
         pid = None
         if not sock_path:
-            pid = wechat_pid()
-            if not pid:
-                raise XError('cloud WeChat is not running')
-            sock_path = f'/proc/{pid}/root/tmp/.X11-unix/X0'
+            disp = os.environ.get('WX_DISPLAY') or os.environ.get('DISPLAY', '')
+            if disp.startswith(':'):
+                num = disp[1:].split('.')[0]
+                sock_path = f'/tmp/.X11-unix/X{num}'
+            else:
+                pid = wechat_pid()
+                if not pid:
+                    raise XError('WeChat is not running')
+                sock_path = f'/proc/{pid}/root/tmp/.X11-unix/X0'
         self.s = socket.socket(socket.AF_UNIX)
         self.s.settimeout(10)
         self.s.connect(sock_path)
-        cookie = cookie if cookie is not None else read_cookie()
-        name = b'MIT-MAGIC-COOKIE-1'
+        if cookie is None:
+            if XAUTH and os.path.exists(XAUTH):
+                cookie = read_cookie()
+            else:
+                cookie = b''
+        name = b'MIT-MAGIC-COOKIE-1' if cookie else b''
         self.s.sendall(struct.pack('<BxHHHHxx', ord('l'), 11, 0, len(name), len(cookie))
                        + name + b'\0' * _pad(len(name)) + cookie + b'\0' * _pad(len(cookie)))
         h = self._recv(8)
@@ -234,7 +244,7 @@ class X:
                 cls = self.prop(w, 'WM_CLASS') or b''
                 if not cls.startswith(b'wechat\0'):
                     continue
-                if (self.prop(w, '_NET_WM_NAME', self.atom('UTF8_STRING')) or b'').decode('utf8', 'replace') != '微信':
+                if (self.prop(w, '_NET_WM_NAME', self.atom('UTF8_STRING')) or b'').decode('utf8', 'replace') not in ('微信', 'Weixin'):
                     continue
                 if self.attrs(w)['map'] != 2:
                     continue
@@ -248,7 +258,7 @@ class X:
         for frame in self.tree(self.root)[1]:
             for w in [frame] + self.tree(frame)[1]:
                 if (self.prop(w, 'WM_CLASS') or b'').startswith(b'wechat\0') and \
-                        (self.prop(w, '_NET_WM_NAME', self.atom('UTF8_STRING')) or b'').decode('utf8', 'replace') == '微信':
+                        (self.prop(w, '_NET_WM_NAME', self.atom('UTF8_STRING')) or b'').decode('utf8', 'replace') in ('微信', 'Weixin'):
                     return True
         return False
 

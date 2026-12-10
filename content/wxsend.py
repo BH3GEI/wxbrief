@@ -72,7 +72,7 @@ class Layout:
         W, H = img.w, img.h
         if W < 800 or H < 500:
             raise Abort('window_small', f'微信窗口太小（{W}x{H}）')
-        chat_bg = img.px(W - 12, H - 12)           # bottom-right corner: input box background
+        chat_bg = img.px(W - 12, H - 40)           # bottom-right area: input box background
         # chat panel: from the right, along the header row, until the colour changes for good
         y = 0
         for yy in range(2, 200):                   # first row with the chat background = top of the header
@@ -81,12 +81,12 @@ class Layout:
         if not y:
             raise Abort('layout', '没找到聊天区（不是聊天界面？）')
         self.header_top = y
-        row = self.header_top + 70
+        row = self.header_top + 8
         x = W - 12
         while x > 100 and _dist(img.px(x, row), chat_bg) <= 6:
             x -= 1
         self.list_right = x + 1
-        if not (300 <= self.list_right <= W - 400):
+        if not (200 <= self.list_right <= W - 300):
             raise Abort('layout', f'没找到会话列表和聊天区的分界（x={self.list_right}）')
         # left sidebar: along a row just below the title strip (above the search box)
         row2 = self.header_top + 6
@@ -95,7 +95,7 @@ class Layout:
         while x > 2 and _dist(img.px(x, row2), list_bg) <= 6:
             x -= 1
         self.sidebar_right = x + 1
-        if not (40 <= self.sidebar_right <= self.list_right - 200):
+        if not (35 <= self.sidebar_right <= self.list_right - 140):
             raise Abort('layout', '没找到左侧栏')
         # search box: below the title strip in the list column, a band of a different colour
         sx = self.sidebar_right + 60
@@ -204,33 +204,38 @@ def whiten(img):
 
 
 def popup_row(img):
-    """The highlighted first result in WeChat's search popup: a band of a lighter background on the panel.
-    Returns {'box', 'text', 'click'} in popup coordinates, or None."""
-    x = 60
-    if img.w < 300 or img.h < 200:
+    """The highlighted first result in WeChat's search popup: a band of a different background on the panel.
+    Returns {'box', 'lines', 'head', 'click', 'height'} in popup coordinates, or None."""
+    s = 0.5 if img.w < 460 else 1.0
+    sc = lambda v: max(1, int(round(v * s)))
+    x = sc(24)
+    if img.w < sc(300) or img.h < sc(200):
         return None
-    bg = img.px(x, 20)
-    y = 20
-    while y < img.h and _dist(img.px(x, y), bg) <= 8:
+    scan_x = max(x + sc(100), img.w - sc(90))
+    y = sc(20)
+    bg = img.px(scan_x, y)
+    while y < img.h and _dist(img.px(scan_x, y), bg) <= 8:
         y += 1
     y0 = y
-    band = img.px(x, y0) if y0 < img.h else bg
-    while y < img.h and _dist(img.px(x, y), band) <= 4:
+    if y0 >= img.h:
+        return None
+    # skip 1-2px rounded border transition
+    band = img.px(scan_x, min(img.h - 1, y0 + sc(6)))
+    while y < img.h and (_dist(img.px(scan_x, y), band) <= 8 or y < y0 + sc(6)):
         y += 1
     y1 = y
-    if not (60 <= y1 - y0 <= 260) or _dist(band, bg) < 10:
+    if not (sc(60) <= y1 - y0 <= sc(260)) or _dist(band, bg) < 10:
         return None
     xr = img.w - 1
-    while xr > x and _dist(img.px(xr, y0 + 4), band) > 4:
+    while xr > x and _dist(img.px(xr, min(img.h - 1, y0 + sc(6))), band) > 8:
         xr -= 1
-    if xr - x < 300:
+    if xr - x < sc(240):
         return None
     cy = (y0 + y1) // 2
-    # the name: centred on a one-line row, or the upper line when a second line (昵称/微信号/包含) follows.
-    # Tight one-line crops read far better than the whole row (the avatar and the ⓘ icon confuse OCR).
-    lines = [(150, cy - 30, xr - 110, cy + 30), (150, max(y0, cy - 54), xr - 110, cy - 2)]
+    lines = [(sc(110), cy - sc(30), xr - sc(60), cy + sc(30)),
+             (sc(110), max(y0, cy - sc(54)), xr - sc(60), cy - sc(2))]
     return {'box': (x, y0, xr, y1), 'lines': lines, 'click': ((x + xr) // 2, cy),
-            'head': (x, max(17, y0 - 56), xr - 90, y0), 'height': y1 - y0}
+            'head': (sc(12), max(sc(4), y0 - sc(56)), xr - sc(60), y0), 'height': y1 - y0}
 
 
 def function_rows(img):
@@ -275,7 +280,7 @@ FUNCTION_CHATS = {'文件传输助手'}
 
 # Sections of the search popup whose first row opens a chat. Anything else (搜索网络结果 suggestions, 功能,
 # 聊天记录...) is refused: its first row opens a web search or a message list, not the chat.
-CHAT_SECTIONS = {'联系人', '群聊', '最常使用'}
+CHAT_SECTIONS = {'联系人', '群聊', '最常使用', 'contacts', 'groupchats', 'mostused', 'tophits', 'recent'}
 ROW_MIN = 90        # chat rows carry an avatar and are tall; web-search suggestion rows are about 60 px
 
 
@@ -536,7 +541,8 @@ class Sender:
             self._clear_search()
             raise Abort('search_failed', '搜索结果里没找到高亮的第一项，已停止')
         head = norm_name(self.ocr(pimg.crop(*row['head'])))
-        if row['height'] < ROW_MIN or head not in CHAT_SECTIONS:
+        row_min = int(ROW_MIN * (0.5 if pimg.w < 460 else 1.0))
+        if row['height'] < row_min or head not in CHAT_SECTIONS:
             frow = self._function_row(pimg, want) if want in {norm_name(x) for x in FUNCTION_CHATS} else None
             if not frow:
                 self._clear_search()
@@ -583,7 +589,7 @@ class Sender:
             raise Abort('no_send_button', '没找到绿色的「发送」按钮，没有发送（文字留在输入框里）')
         (bx0, by0, bx1, by1), centre = btn
         label = norm_name(self.ocr(whiten(img.crop(bx0 + 2, by0 + 2, bx1 - 2, by1 - 2))))
-        if label not in ('发送', '发送s'):          # some builds show the shortcut: 发送(S)
+        if label not in ('发送', '发送s', 'send', 'sends'):          # some builds show the shortcut: 发送(S) / Send(S)
             raise Abort('no_send_button', f'按钮上的字是「{label}」而不是「发送」，没有发送（文字留在输入框里）')
         self._check_clear(win, centre)
         return centre, lay

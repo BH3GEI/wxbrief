@@ -16,8 +16,8 @@ import runenv, wxdb
 VAR = runenv.var_dir()
 PASS = VAR + '/pass.bin'
 KEYS = VAR + '/keys.json'
-WECHAT_EXE = '/lzcapp/var/apps/wechat/opt/wechat/wechat'  # path as seen inside the cloud WeChat container
-USE_GDB = runenv.LAZYCAT
+WECHAT_EXE = os.environ.get('WECHAT_EXE', '/lzcapp/var/apps/wechat/opt/wechat/wechat' if runenv.LAZYCAT else '/opt/wechat/wechat')
+USE_GDB = runenv.LAZYCAT or sys.platform == 'linux'
 MACOS = sys.platform == 'darwin'
 LLDB_AFTER = 4   # macOS: consecutive memory-scan misses (WeChat running) before switching to the lldb hook
 # On Lazycat the privileged part (ptrace) lives in a separate container (capturer.py). The worker
@@ -138,11 +138,17 @@ class Keys:
         if not pr or pr.poll() is not None:
             return
         import signal
-        pr.send_signal(signal.SIGINT)
+        if os.geteuid() != 0:
+            subprocess.run(['sudo', '-n', 'kill', '-INT', str(pr.pid)], check=False)
+        else:
+            pr.send_signal(signal.SIGINT)
         try:
             pr.wait(15)
         except Exception:
-            pr.send_signal(signal.SIGINT)
+            if os.geteuid() != 0:
+                subprocess.run(['sudo', '-n', 'kill', '-INT', str(pr.pid)], check=False)
+            else:
+                pr.send_signal(signal.SIGINT)
             try:
                 pr.wait(15)
             except Exception:
@@ -460,8 +466,8 @@ class Keys:
             script = GDB_SCRIPT.replace('ADDR', hex(addr))
             sp = '/tmp/wx_cap.gdb'
             open(sp, 'w').write(script)
-            pr = subprocess.Popen(['gdb', '-q', '--nx', '-batch', '-p', str(pid), '-x', sp],
-                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            cmd = (['sudo', '-n'] if os.geteuid() != 0 else []) + ['gdb', '-q', '--nx', '-batch', '-p', str(pid), '-x', sp]
+            pr = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             self.gdb = pr
             for line in pr.stdout:
                 m = re.match(r'CAND=([0-9a-f]{64})', line)
@@ -548,14 +554,18 @@ def wxid():
 
 
 def find_wechat_pid():
-    """Host PID of the cloud WeChat main process that has our account's databases open."""
+    """Host PID of the WeChat main process that has our account's databases open."""
     want = '/xwechat_files/' + wxid() if wxid() else '/xwechat_files/'
+    fallback = None
     for p in os.listdir('/proc'):
         if not p.isdigit():
             continue
         try:
             if os.readlink(f'/proc/{p}/exe') != WECHAT_EXE:
                 continue
+            cmd = open(f'/proc/{p}/cmdline', 'rb').read()
+            if fallback is None and b'--type=' not in cmd:
+                fallback = int(p)
             for fd in os.listdir(f'/proc/{p}/fd'):
                 try:
                     if want in os.readlink(f'/proc/{p}/fd/{fd}'):
@@ -564,7 +574,7 @@ def find_wechat_pid():
                     pass
         except OSError:
             pass
-    return None
+    return fallback if not runenv.LAZYCAT else None
 
 
 def _sections(data):
@@ -633,10 +643,14 @@ def hook_address(pid):
             o = int(p[2], 16)
             if o <= foff < o + (b - a):
                 addr = a + foff - o
-                with open(f'/proc/{pid}/mem', 'rb', 0) as m:
-                    m.seek(addr)
-                    if m.read(3) != FUNC_HEAD:
-                        raise RuntimeError('hook bytes mismatch')
+                try:
+                    with open(f'/proc/{pid}/mem', 'rb', 0) as m:
+                        m.seek(addr)
+                        head = m.read(3)
+                except PermissionError:
+                    head = data[foff:foff + 3]
+                if head != FUNC_HEAD:
+                    raise RuntimeError('hook bytes mismatch')
                 return addr
     raise RuntimeError('hook not mapped')
 

@@ -51,6 +51,8 @@ def wechat_dir_candidates():
         for sub in ('Documents', 'OneDrive\\Documents', 'OneDrive\\文档'):
             yield os.path.join(home, sub, 'xwechat_files')
     else:
+        yield os.path.join(home, 'Documents', 'xwechat_files')
+        yield os.path.join(home, 'xwechat_files')
         yield '/wechat/xwechat_files'   # cloud WeChat mount inside the Lazycat container
 
 
