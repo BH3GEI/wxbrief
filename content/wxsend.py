@@ -348,6 +348,68 @@ def tesseract(img, psm=None):
         os.remove(path)
 
 
+def _ocr_tsv_lines(img):
+    """Run tesseract TSV on a popup image and return [(y_center, text), ...] in popup coordinates."""
+    n = img.w * img.h
+    if not n:
+        return []
+    g_max = bytearray(n)
+    total = 0
+    for i in range(n):
+        v = max(img.rgb[3 * i], img.rgb[3 * i + 1], img.rgb[3 * i + 2])
+        g_max[i] = v; total += v
+    if total / n < 128:
+        g = bytearray(255 - v for v in g_max)
+    else:
+        g = bytearray(min(img.rgb[3 * i], img.rgb[3 * i + 1], img.rgb[3 * i + 2]) for i in range(n))
+    w, h, scale = img.w, img.h, 1
+    if img.w < 460:
+        g, w, h = _upscale2x(g, w, h)
+        scale = 2
+    with tempfile.NamedTemporaryFile(suffix='.pgm', delete=False) as f:
+        f.write(b'P5 %d %d 255\n' % (w, h) + bytes(g))
+        path = f.name
+    try:
+        r = subprocess.run(['tesseract', path, 'stdout', '-l', TESS_LANG, '--psm', '6', 'tsv'],
+                           capture_output=True, timeout=30)
+        out = r.stdout.decode('utf-8', 'replace')
+    finally:
+        os.remove(path)
+    grouped = {}
+    for row in out.splitlines()[1:]:
+        cols = row.split('\t')
+        if len(cols) >= 12 and cols[11].strip():
+            key = (cols[2], cols[3], cols[4])
+            top, height = int(cols[7]) // scale, int(cols[9]) // scale
+            grouped.setdefault(key, []).append((top + height // 2, cols[11].strip()))
+    lines = []
+    for ws in grouped.values():
+        yc = sum(y for y, _ in ws) // len(ws)
+        lines.append((yc, ' '.join(t for _, t in ws)))
+    lines.sort(key=lambda x: x[0])
+    return lines
+
+
+def _find_section_hit(img, want):
+    """Scan a search popup for a Contacts/Group Chats section below Internet search results and return a click row."""
+    lines = _ocr_tsv_lines(img)
+    in_chat_sec = False
+    for yc, txt in lines:
+        nt = norm_name(txt)
+        if any(sec in nt for sec in ('groupchats', 'roupchats', 'contacts', 'mostused', '联系人', '群聊', '最常使用')):
+            in_chat_sec = True
+            continue
+        if any(stop in nt for stop in ('chathistory', 'athistory', 'internetsearch', 'temetsearch', '聊天记录', '搜索网络', '功能')):
+            in_chat_sec = False
+            continue
+        if in_chat_sec and (name_matches(txt, want) or (len(want) >= 3 and want in nt)):
+            s = 0.5 if img.w < 460 else 1.0
+            half = int(28 * s)
+            return {'box': (int(24 * s), max(0, yc - half), img.w - int(24 * s), min(img.h, yc + half)),
+                    'click': (img.w // 2, yc), 'height': half * 2}
+    return None
+
+
 # ---------------- windows over the main one at the 发送 click ----------------
 # WeChat opens small windows of its own next to the input box while text is in it: typing or pasting a word such as
 # a common word such as "哈哈" shows a sticker suggestion strip (按"向下"键选择表情, 704x328 on the cloud WeChat, just above the input
@@ -581,6 +643,22 @@ class Sender:
         row_min = int(ROW_MIN * (0.5 if pimg.w < 460 else 1.0))
         if row['height'] < row_min or head not in CHAT_SECTIONS:
             frow = self._function_row(pimg, want) if want in {norm_name(x) for x in FUNCTION_CHATS} else None
+            if not frow and self.ocr is tesseract:
+                frow = _find_section_hit(pimg, want)
+                if not frow and len(name) >= 4:
+                    # Some WeChat builds bury un-saved group chats under Internet results for full queries;
+                    # retry with a 2-char prefix while still matching the FULL target name in Group Chats.
+                    self.g.set_clipboard(name[:2])
+                    self.g.key('ctrl', 'a'); self.sleep(0.2); self.g.key('ctrl', 'v'); self.sleep(1.2)
+                    pop2 = self.g.popup(win)
+                    if pop2:
+                        try:
+                            pimg2 = self.g.image(pop2)
+                            hit2 = _find_section_hit(pimg2, want)
+                            if hit2:
+                                pop, pimg, frow = pop2, pimg2, hit2
+                        except XError:
+                            pass
             if not frow:
                 self._clear_search()
                 raise Abort('search_mismatch', f'搜索结果第一项不是联系人或群聊（分组「{head}」），没有打开')
