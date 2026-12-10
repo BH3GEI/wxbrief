@@ -51,7 +51,7 @@ def name_matches(got, want):
         return False
     if g == w:
         return True
-    if len(w) >= 6 and abs(len(g) - len(w)) <= 1:
+    if len(w) >= 5 and abs(len(g) - len(w)) <= 1:
         diff = sum(1 for a, b in zip(g, w) if a != b) + abs(len(g) - len(w))
         if diff <= 1 or (len(w) >= 10 and difflib.SequenceMatcher(None, g, w).ratio() >= 0.88):
             return True
