@@ -288,20 +288,43 @@ def first_line(text):
     return next((l.strip() for l in (text or '').splitlines() if l.strip()), '')
 
 
+def _upscale2x(g, w, h):
+    """2x bilinear upscale of a grayscale bytearray for crisp 1x-DPI OCR."""
+    nw, nh = w * 2, h * 2
+    out = bytearray(nw * nh)
+    for y in range(nh):
+        sy = min(h - 1, y >> 1)
+        sy1 = min(h - 1, sy + (y & 1))
+        r0, r1 = sy * w, sy1 * w
+        row = y * nw
+        for x in range(nw):
+            sx = min(w - 1, x >> 1)
+            sx1 = min(w - 1, sx + (x & 1))
+            out[row + x] = (g[r0 + sx] + g[r0 + sx1] + g[r1 + sx] + g[r1 + sx1]) >> 2
+    return out, nw, nh
+
+
 # ---------------- OCR ----------------
 def tesseract(img, psm=None):
-    """OCR with tesseract (chi_sim+eng): one line, or a block (psm 6) when the crop is tall. Dark backgrounds are
-    inverted first."""
+    """OCR with tesseract (chi_sim+eng): one line, or a block (psm 6) when the crop is tall.
+    Dark backgrounds use max-channel + invert; light backgrounds use min-channel so green matched
+    text stays dark and high-contrast. Small 1x-DPI crops are upscaled 2x."""
     psm = psm or ('6' if img.h > 100 else '7')
-    g = bytearray(img.w * img.h)
+    n = img.w * img.h
+    g_max = bytearray(n)
     total = 0
-    for i in range(img.w * img.h):
-        v = max(img.rgb[3 * i], img.rgb[3 * i + 1], img.rgb[3 * i + 2])   # green (matched) text stays bright
-        g[i] = v; total += v
-    if img.w * img.h and total / (img.w * img.h) < 128:
-        g = bytearray(255 - v for v in g)
+    for i in range(n):
+        v = max(img.rgb[3 * i], img.rgb[3 * i + 1], img.rgb[3 * i + 2])
+        g_max[i] = v; total += v
+    if n and total / n < 128:
+        g = bytearray(255 - v for v in g_max)
+    else:
+        g = bytearray(min(img.rgb[3 * i], img.rgb[3 * i + 1], img.rgb[3 * i + 2]) for i in range(n))
+    w, h = img.w, img.h
+    if h < 60 and w > 0 and h > 0:
+        g, w, h = _upscale2x(g, w, h)
     with tempfile.NamedTemporaryFile(suffix='.pgm', delete=False) as f:
-        f.write(b'P5 %d %d 255\n' % (img.w, img.h) + bytes(g))
+        f.write(b'P5 %d %d 255\n' % (w, h) + bytes(g))
         path = f.name
     try:
         r = subprocess.run(['tesseract', path, 'stdout', '-l', TESS_LANG, '--psm', str(psm)],
