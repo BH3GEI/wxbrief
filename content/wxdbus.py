@@ -83,10 +83,11 @@ class Bus:
 def wechat_bus():
     for d in glob.glob('/proc/[0-9]*'):
         try:
-            if open(d + '/cmdline', 'rb').read().split(b'\0')[0].endswith(b'/usr/bin/wechat'):
+            cmd = open(d + '/cmdline', 'rb').read().split(b'\0')
+            if cmd[0].endswith((b'/usr/bin/wechat', b'/opt/wechat/wechat')) and not any(a.startswith(b'--type=') for a in cmd[1:]):
                 env = dict(x.split('=', 1) for x in open(d + '/environ').read().split('\0') if '=' in x)
                 a = env['DBUS_SESSION_BUS_ADDRESS']; p = a.split('path=')[1].split(',')[0]
-                return d + '/root' + p
+                return p if os.path.exists(p) else (d + '/root' + p)
         except Exception: pass
 
 
