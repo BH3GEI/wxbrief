@@ -28,9 +28,9 @@ def sender(f):
     return wxsend.Sender(f, ocr=f.ocr, sleep=lambda s: None, log=lambda *a: None, shots=TMP + '/shots', may_send=lambda c: True)
 
 
-def run(f, name, text='你好，测试', dry=False):
+def run(f, name, text='你好，测试', dry=False, chat=None):
     try:
-        return sender(f).run({'id': 1, 'chat_name': name, 'text': text}, dry=dry)
+        return sender(f).run({'id': 1, 'chat': chat, 'chat_name': name, 'text': text}, dry=dry)
     except wxsend.Abort as e:
         return ('abort', e.code, e.note)
 
@@ -38,9 +38,19 @@ def run(f, name, text='你好，测试', dry=False):
 try:
     # ---- names
     check('norm: spaces from OCR ignored', wxsend.norm_name('程 思 哲') == wxsend.norm_name('程思哲'))
-    check('title: group member count dropped', wxsend.title_name('GAAC Upstream Labs 战 队 讨 论 (13)') == wxsend.norm_name('GAAC Upstream Labs 战队讨论'))
-    check('title: full-width parens too', wxsend.title_name('项目群（8）') == wxsend.norm_name('项目群'))
+    check('title: group member count dropped', wxsend.title_name('GAAC Upstream Labs 战 队 讨 论 (13)', group=True) == wxsend.norm_name('GAAC Upstream Labs 战队讨论'))
+    check('title: full-width parens too', wxsend.title_name('项目群（8）', group=True) == wxsend.norm_name('项目群'))
     check('title: different names differ', wxsend.title_name('程思哲2') != wxsend.norm_name('程思哲'))
+    tm, nn = wxsend.title_matches, wxsend.norm_name
+    job27 = '蓝 色 空 间 号 (11)\nG 2 人 正 在 通 话 >'          # job 27: spaced OCR, member count, group call banner
+    check('title: job 27 (spaces + (11) + call banner line) matches the group', tm(job27, nn('蓝色空间号'), group=True))
+    check('title: same text is not taken for a private chat (no count stripping)', not tm(job27, nn('蓝色空间号')))
+    check('title: full-width count with spaces inside', tm('项 目 群 （ 1 2 ）', nn('项目群'), group=True))
+    check('title: banner line only, first line is the name', tm('项目群 (5)\n3 人正在通话 >', nn('项目群'), group=True))
+    check('title: private remark ending in (2) matches only as written', tm('张三(2)', nn('张三(2)')) and not tm('张三(2)', nn('张三')))
+    check('title: group whose name ends in (11) matches with or without the count', tm('读书会(11) (40)', nn('读书会(11)'), group=True)
+          and tm('读书会(11)', nn('读书会(11)'), group=True))
+    check('title: a different group still differs', not tm('蓝色空间号2群 (11)\n2 人正在通话 >', nn('蓝色空间号'), group=True))
 
     # ---- layout on the fake window
     lay = wxsend.Layout(FakeWeChat().image(1))
@@ -105,7 +115,7 @@ try:
     r = run(f, '程思哲')
     check('top hit is a short (no avatar) row: refused', r[:2] == ('abort', 'search_mismatch') and f.current == '小王', r)
     f = FakeWeChat(current='小王', titles={'g@chatroom': '项目群 (5)'}, hits={'项目群': 'g@chatroom'}, labels={'项目群': '项目群'}); f.heading = '群聊'
-    r = run(f, '项目群')
+    r = run(f, '项目群', chat='g@chatroom')
     check('top hit under 群聊: accepted', r[0] == 'submitted' and f.sent == [('g@chatroom', '你好，测试')], r)
 
     f = FakeWeChat(current='小王'); f.popup_flicker = True
@@ -168,7 +178,7 @@ try:
 
     f = FakeWeChat(current='小王', titles={'GAAC群@chatroom': 'GAAC Upstream Labs 战 队 讨 论 (13)'},
                    hits={'GAAC Upstream Labs 战队讨论': 'GAAC群@chatroom'}, labels={'GAAC Upstream Labs 战队讨论': 'GAAC Upstream Labs 战队讨论'})
-    r = run(f, 'GAAC Upstream Labs 战队讨论', '群消息')
+    r = run(f, 'GAAC Upstream Labs 战队讨论', '群消息', chat='GAAC群@chatroom')
     check('group: title with member count and OCR spaces accepted', r[0] == 'submitted' and f.sent == [('GAAC群@chatroom', '群消息')], (r, f.sent))
 
     f = FakeWeChat(current='小王')
@@ -230,7 +240,7 @@ try:
             setattr(f, k, v)
         return f
     f = grp()
-    r = run(f, '蓝色空间号')
+    r = run(f, '蓝色空间号', chat='g@chatroom')
     check('web suggestions on top, group under 群聊: opened that row, sent, no Enter',
           r[0] == 'submitted' and f.sent == [('g@chatroom', '你好，测试')] and 'return' not in f.keys, (r, f.sent))
     f = grp(group_label='蓝色空间号2群')
@@ -245,14 +255,20 @@ try:
     check('two rows read the same name: refused (search_ambiguous)', r[:2] == ('abort', 'search_ambiguous')
           and f.current == '小王' and f.search == '' and f.sent == [], r)
     f = grp(group2=('g2@chatroom', '蓝色空间号粉丝群'))
-    r = run(f, '蓝色空间号')
+    r = run(f, '蓝色空间号', chat='g@chatroom')
     check('second row with a longer name: the exact one is opened', r[0] == 'submitted' and f.sent == [('g@chatroom', '你好，测试')], r)
     f = grp(titles={'g@chatroom': '别的群 (3)'})
-    r = run(f, '蓝色空间号')
+    r = run(f, '蓝色空间号', chat='g@chatroom')
     check('group row opened but title differs: aborted (title_mismatch), nothing sent', r[:2] == ('abort', 'title_mismatch') and f.sent == [], r)
     f = grp(); f.heading = '联系人'; f.row = ROW; f.labels = {'蓝色空间号': '蓝色空间号粉丝'}
-    r = run(f, '蓝色空间号')
+    r = run(f, '蓝色空间号', chat='g@chatroom')
     check('top contact is someone else, exact group below: the group is opened', r[0] == 'submitted' and f.sent == [('g@chatroom', '你好，测试')], r)
+    f = grp(titles={'g@chatroom': '蓝 色 空 间 号 (11)\nG 2 人 正 在 通 话 >'})
+    r = run(f, '蓝色空间号', chat='g@chatroom')
+    check('group title with a call banner under it (job 27): sent', r[0] == 'submitted' and f.sent == [('g@chatroom', '你好，测试')], r)
+    f = grp(titles={'g@chatroom': '蓝色空间号 (11)'})
+    r = run(f, '蓝色空间号', chat='wxid_x')
+    check('same title for a private chat id: refused (title_mismatch)', r[:2] == ('abort', 'title_mismatch') and f.sent == [], r)
     f = grp(group='文件传输助手', group_label='文件传输助手'); f.labels = {'文件传输助手': '文件传输助手'}; f.hits = {'文件传输助手': 'web'}
     r = run(f, '文件传输助手')
     check('文件传输助手 only via its 功能 row: a 群聊 row of that name is not used', r[:2] == ('abort', 'search_mismatch') and f.current == '小王', r)

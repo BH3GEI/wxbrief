@@ -44,11 +44,28 @@ def norm_name(s):
     return ''.join(ch for ch in s if ch.isalnum()).lower()
 
 
-def title_name(ocr_text):
-    """The chat name from the title bar text: groups end in '(member count)'."""
-    t = unicodedata.normalize('NFKC', (ocr_text or '').strip())
-    t = re.sub(r'\s*\(\s*\d+\s*\)\s*$', '', t)
+MEMBER_COUNT = re.compile(r'\s*[(（]\s*[\d\s]+[)）]\s*$')
+
+
+def title_line(ocr_text):
+    """The first non-empty line of the title bar text. A group call banner (e.g. "2 人正在通话 >") can sit right under
+    the title and land in the same crop as a second line; it is not part of the name."""
+    return next((l.strip() for l in (ocr_text or '').splitlines() if l.strip()), '')
+
+
+def title_name(ocr_text, group=False):
+    """The chat name from the title bar text, normalised. Group titles end in '(member count)', which is dropped
+    for groups only: a private chat's remark may itself end in '(2)'."""
+    t = unicodedata.normalize('NFKC', title_line(ocr_text))
+    if group:
+        t = MEMBER_COUNT.sub('', t)
     return norm_name(t)
+
+
+def title_matches(ocr_text, want, group=False):
+    """The title reads exactly the target: as read, or (groups only) without the member count. A group whose name
+    itself ends in '(11)' then still matches either way."""
+    return title_name(ocr_text) == want or (group and title_name(ocr_text, group=True) == want)
 
 
 # ---------------- layout, from pixels ----------------
@@ -467,6 +484,7 @@ class Sender:
         self.may_send = may_send or sendq.may_send
         self.sleep = sleep or (lambda s: gui.pump(s))
         self.shots = shots or sendq.SHOTS
+        self.group = False                      # the job's chat is a group (@chatroom): its title carries '(n)'
 
     def _win(self):
         w = self.g.main_window()
@@ -498,7 +516,7 @@ class Sender:
 
     def _title_ok(self, img, lay, want):
         got = self._read(img, lay.title_box)
-        return title_name(got) == want, got
+        return title_matches(got, want, self.group), got
 
     def save_shot(self, img, jid):
         try:
@@ -749,6 +767,7 @@ class Sender:
             self.log('sender: refused, not in the sendable list:', job.get('chat'))
             raise Abort('not_sendable', '已拒绝：' + sendq.NOT_SENDABLE + '，没有发送')
         want = norm_name(name)
+        self.group = str(job.get('chat') or '').endswith('@chatroom')
         is_file = job.get('kind') == 'file'
         wx_path = None
         if is_file and not dry:
