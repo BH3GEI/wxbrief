@@ -233,6 +233,54 @@ def popup_row(img):
             'head': (x, max(17, y0 - 56), xr - 90, y0), 'height': y1 - y0}
 
 
+def section_lines(img):
+    """y of the section separators in the search popup (the 1-3 px line under each heading such as 搜索网络结果,
+    群聊, 联系人). It starts right of the highlight band's left edge, so x 60 is still the panel background there."""
+    if img.w < 300 or img.h < 200:
+        return []
+    bg = img.px(60, 20)
+    out, run = [], None
+    for y in range(20, img.h - 1):
+        if _dist(img.px(60, y), bg) <= 8 and _hline(img, y, 80, img.w - 80, bg):
+            run = [run[0], y] if run else [y, y]
+        elif run:
+            if run[1] - run[0] < 3:
+                out.append(run[1])
+            run = None
+    return out
+
+
+def section_rows(img):
+    """Chat rows (avatar at the left) of every section below a separator, with that section's heading crop.
+    Returns [{'head', 'rows': [{'box', 'lines', 'click', 'height'}]}], in popup coordinates."""
+    lines = section_lines(img)
+    bg = img.px(60, 20)
+    xr = img.w - 50
+    out = []
+    for i, ys in enumerate(lines):
+        end = lines[i + 1] - 2 if i + 1 < len(lines) else img.h - 4
+        runs, run = [], None
+        for y in range(ys + 3, end):
+            if any(_dist(img.px(x, y), bg) > 10 for x in (78, 90, 106, 122, 134)):
+                run = [run[0], y] if run else [y, y]
+            elif run:
+                runs.append(run); run = None
+        if run:
+            runs.append(run)
+        rows = []
+        for y0, y1 in runs:
+            cy = (y0 + y1) // 2
+            if not (ROW_MIN * 2 // 3 <= y1 - y0 + 1 <= 130):     # the avatar (about 66 px); heading text is ~20 px
+                continue
+            if _dist(img.px(60, cy), bg) > 8:                     # a highlighted band (the top hit), not an avatar
+                continue
+            rows.append({'box': (60, max(ys + 2, y0 - 8), xr, min(end, y1 + 8)),
+                         'lines': [(150, cy - 30, xr - 110, cy + 30), (150, max(y0, cy - 54), xr - 110, cy - 2)],
+                         'click': ((60 + xr) // 2, cy), 'height': y1 - y0 + 1})
+        out.append({'head': (60, max(17, ys - 56), xr - 90, ys), 'rows': rows})
+    return out
+
+
 def function_rows(img):
     """Rows of the search popup's 功能 section: a solid green disc icon at the left (文件传输助手 has one; web
     suggestions and chat-history rows do not). Returns a list of {'box', 'name', 'head', 'click', 'height'}."""
@@ -273,8 +321,10 @@ def function_rows(img):
 FUNCTION_CHATS = {'文件传输助手'}
 
 
-# Sections of the search popup whose first row opens a chat. Anything else (搜索网络结果 suggestions, 功能,
-# 聊天记录...) is refused: its first row opens a web search or a message list, not the chat.
+# Sections of the search popup whose rows open a chat. Anything else (搜索网络结果 suggestions, 功能,
+# 聊天记录...) is refused: its rows open a web search or a message list, not the chat. When the top hit is not such
+# a row (a name that is also a popular search term gets 搜索网络结果 first), the exact name is looked for in these
+# sections further down (section_rows).
 CHAT_SECTIONS = {'联系人', '群聊', '最常使用'}
 ROW_MIN = 90        # chat rows carry an avatar and are tall; web-search suggestion rows are about 60 px
 
@@ -483,6 +533,26 @@ class Sender:
             return None                 # only the first such row is considered
         return None
 
+    def _row_name(self, pimg, row, want):
+        """What a chat row reads: the line that equals the target if one does, else the first one."""
+        reads = [first_line(self.ocr(pimg.crop(*b))) for b in row['lines']]
+        return next((r for r in reads if norm_name(r) == want), reads[0])
+
+    def _section_row(self, pimg, want, name):
+        """The one row under a 联系人 / 群聊 / 最常使用 heading (below the top hit) whose name reads exactly the
+        target. None when there is none; Abort when two rows read the same (OCR drops emoji and punctuation)."""
+        found = []
+        for sec in section_rows(pimg):
+            if not sec['rows'] or norm_name(self.ocr(pimg.crop(*sec['head']))) not in CHAT_SECTIONS:
+                continue
+            for r in sec['rows']:
+                if r['height'] >= ROW_MIN * 2 // 3 and norm_name(self._row_name(pimg, r, want)) == want:
+                    found.append(r)
+        if len(found) > 1:
+            self._clear_search()
+            raise Abort('search_ambiguous', f'搜索结果里有 {len(found)} 个会话都叫「{name}」，无法确定是哪一个，没有打开')
+        return found[0] if found else None
+
     def open_chat(self, win, name):
         """Open the chat named `name` through WeChat's search and check its title. Never presses Enter or Esc here:
         the matching result row is clicked after its text was read, and the title is read after it opened."""
@@ -537,17 +607,25 @@ class Sender:
             raise Abort('search_failed', '搜索结果里没找到高亮的第一项，已停止')
         head = norm_name(self.ocr(pimg.crop(*row['head'])))
         if row['height'] < ROW_MIN or head not in CHAT_SECTIONS:
-            frow = self._function_row(pimg, want) if want in {norm_name(x) for x in FUNCTION_CHATS} else None
+            if want in {norm_name(x) for x in FUNCTION_CHATS}:
+                frow = self._function_row(pimg, want)
+            else:
+                # a name that is also a popular search term (e.g. 蓝色空间号) puts 搜索网络结果 suggestions on top;
+                # the chat itself is then listed further down under 群聊 / 联系人
+                frow = self._section_row(pimg, want, name)
             if not frow:
                 self._clear_search()
-                raise Abort('search_mismatch', f'搜索结果第一项不是联系人或群聊（分组「{head}」），没有打开')
+                raise Abort('search_mismatch', f'搜索结果第一项不是联系人或群聊（分组「{head}」），'
+                                               f'下方的联系人/群聊分组里也没有「{name}」，没有打开')
             row = frow
         else:
-            reads = [first_line(self.ocr(pimg.crop(*b))) for b in row['lines']]
-            got = next((r for r in reads if norm_name(r) == want), reads[0])
+            got = self._row_name(pimg, row, want)
             if norm_name(got) != want:
-                self._clear_search()
-                raise Abort('search_mismatch', f'搜索结果第一项是「{got}」，不是「{name}」，没有打开')
+                frow = self._section_row(pimg, want, name)
+                if not frow:
+                    self._clear_search()
+                    raise Abort('search_mismatch', f'搜索结果第一项是「{got}」，不是「{name}」，没有打开')
+                row = frow
         # click exactly the row that was read: same popup, same pixels, nothing on top of it
         try:
             same = self.g.popup(win) == pop and self.g.image(pop).crop(*row['box']).rgb == pimg.crop(*row['box']).rgb

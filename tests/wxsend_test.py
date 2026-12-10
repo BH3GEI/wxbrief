@@ -221,6 +221,42 @@ try:
     r = run(f, '程思哲')
     check('the 功能 path is only for 文件传输助手: other names refused', r[:2] == ('abort', 'search_mismatch') and f.current == '小王', r)
 
+    # ---- a chat whose name is also a popular search term: 搜索网络结果 on top, the chat under 群聊 further down
+    def grp(**kw):
+        f = FakeWeChat(current='小王', titles={'g@chatroom': '蓝色空间号 (12)'})
+        f.heading = '搜索网络结果'; f.row = (72, 134); f.group = 'g@chatroom'
+        f.labels = {'蓝色空间号': '蓝色空间号'}; f.hits = {'蓝色空间号': 'web'}; f.group_label = '蓝色空间号'
+        for k, v in kw.items():
+            setattr(f, k, v)
+        return f
+    f = grp()
+    r = run(f, '蓝色空间号')
+    check('web suggestions on top, group under 群聊: opened that row, sent, no Enter',
+          r[0] == 'submitted' and f.sent == [('g@chatroom', '你好，测试')] and 'return' not in f.keys, (r, f.sent))
+    f = grp(group_label='蓝色空间号2群')
+    r = run(f, '蓝色空间号')
+    check('群聊 row with another name: refused, web suggestion not clicked', r[:2] == ('abort', 'search_mismatch')
+          and f.current == '小王' and f.search == '' and f.sent == [], r)
+    f = grp(group_heading='聊天记录')
+    r = run(f, '蓝色空间号')
+    check('matching row under 聊天记录: refused', r[:2] == ('abort', 'search_mismatch') and f.current == '小王', r)
+    f = grp(group2=('g2@chatroom', '蓝色空间号'))
+    r = run(f, '蓝色空间号')
+    check('two rows read the same name: refused (search_ambiguous)', r[:2] == ('abort', 'search_ambiguous')
+          and f.current == '小王' and f.search == '' and f.sent == [], r)
+    f = grp(group2=('g2@chatroom', '蓝色空间号粉丝群'))
+    r = run(f, '蓝色空间号')
+    check('second row with a longer name: the exact one is opened', r[0] == 'submitted' and f.sent == [('g@chatroom', '你好，测试')], r)
+    f = grp(titles={'g@chatroom': '别的群 (3)'})
+    r = run(f, '蓝色空间号')
+    check('group row opened but title differs: aborted (title_mismatch), nothing sent', r[:2] == ('abort', 'title_mismatch') and f.sent == [], r)
+    f = grp(); f.heading = '联系人'; f.row = ROW; f.labels = {'蓝色空间号': '蓝色空间号粉丝'}
+    r = run(f, '蓝色空间号')
+    check('top contact is someone else, exact group below: the group is opened', r[0] == 'submitted' and f.sent == [('g@chatroom', '你好，测试')], r)
+    f = grp(group='文件传输助手', group_label='文件传输助手'); f.labels = {'文件传输助手': '文件传输助手'}; f.hits = {'文件传输助手': 'web'}
+    r = run(f, '文件传输助手')
+    check('文件传输助手 only via its 功能 row: a 群聊 row of that name is not used', r[:2] == ('abort', 'search_mismatch') and f.current == '小王', r)
+
     # ---- the 发送 button: the only way a message goes out
     check('Return is not even a known key in wxgui', 'return' not in wxgui.KS and 'escape' not in wxgui.KS)
     f = FakeWeChat(current='程思哲')

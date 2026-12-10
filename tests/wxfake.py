@@ -11,6 +11,8 @@ SEARCH = (90, 54, 285, 86)
 M_TITLE, M_SEARCH, M_ROW, M_HEAD = (250, 0, 1), (250, 0, 2), (250, 0, 3), (250, 0, 4)
 M_FHEAD, M_FNAME = (250, 0, 5), (250, 0, 6)
 FROW = (462, 528)                        # the 功能 row (green disc icon) in the popup
+M_GHEAD, M_GNAME, M_GNAME2 = (250, 0, 7), (250, 0, 8), (250, 0, 9)
+GROW, GROW2 = (462, 528), (548, 614)       # chat rows (avatar) under a 群聊 / 联系人 heading below the top hit
 M_SEND = (251, 251, 251)                 # label of the 发送 button (survives whiten())
 BTN = (W - 150, H - 54, W - 50, H - 20)  # the 发送 button, green while the input box has text
 POP = 2                                  # window id of the search popup
@@ -45,6 +47,10 @@ class FakeWeChat:
         self.func_heading = '功能'
         self.func_label = None
         self.func_disc = True
+        self.group = None                   # chat listed in a section below the top hit (separator + heading + avatar row)
+        self.group_heading = '群聊'
+        self.group_label = None
+        self.group2 = None                  # a second row in that section: (chat, what it reads)
         self.on_paste = None                # hook: called after a paste
         self.keys = []
         self.pop_rect = (100, 100, PW, PH)  # where the popup is (root = main window coordinates here)
@@ -79,6 +85,14 @@ class FakeWeChat:
         if win == POP:
             if self.popup_open and self.func and FROW[0] - 8 <= y < FROW[1] + 8:
                 self.current = self.func
+                self.search = ''; self.focus = 'input'; self.popup_open = False
+                return
+            if self.popup_open and self.group and GROW[0] - 8 <= y < GROW[1] + 8:
+                self.current = self.group
+                self.search = ''; self.focus = 'input'; self.popup_open = False
+                return
+            if self.popup_open and self.group2 and GROW2[0] - 8 <= y < GROW2[1] + 8:
+                self.current = self.group2[0]
                 self.search = ''; self.focus = 'input'; self.popup_open = False
                 return
             if self.popup_open and self.row[0] <= y < self.row[1]:
@@ -137,6 +151,15 @@ class FakeWeChat:
                 rect(72, FROW[0], 140, FROW[1], (7, 193, 96))
                 rect(95, FROW[0] + 20, 115, FROW[1] - 20, (240, 240, 240))       # the icon's white glyph
             rect(200, 492, 204, 496, M_FNAME)
+        if self.group:
+            rect(72, 70, 680, 72, LINE)                            # separator under the top heading
+            rect(200, 410, 204, 414, M_GHEAD)
+            rect(72, 436, 680, 438, LINE)                          # separator under 群聊
+            rect(72, GROW[0], 140, GROW[1], (200, 150, 120))       # avatar
+            rect(200, 492, 204, 496, M_GNAME)
+            if self.group2:
+                rect(72, GROW2[0], 140, GROW2[1], (120, 150, 200))
+                rect(200, 578, 204, 582, M_GNAME2)
         if self.popup_flicker:
             self.popup_flicker = False
             rect(170, 140, 200, 150, (90, 90, 90))
@@ -191,6 +214,12 @@ class FakeWeChat:
                 return self.func_heading
             if p == M_FNAME:
                 return self.func_label or self.func
+            if p == M_GHEAD:
+                return self.group_heading
+            if p == M_GNAME:
+                return self.group_label or self.group
+            if p == M_GNAME2:
+                return self.group2[1]
             if p == M_SEND:
                 return self.button_label
         return ''
