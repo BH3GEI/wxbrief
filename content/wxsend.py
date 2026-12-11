@@ -73,6 +73,13 @@ def _dist(a, b):
     return abs(a[0] - b[0]) + abs(a[1] - b[1]) + abs(a[2] - b[2])
 
 
+def _commonest(pixels):
+    counts = {}
+    for p in pixels:
+        counts[p] = counts.get(p, 0) + 1
+    return max(counts, key=counts.get) if counts else None
+
+
 def _hline(img, y, x0, x1, bg):
     """Row y between x0 and x1 is one colour that is not the background (a separator or a box edge)."""
     xs = range(x0, x1, 7)
@@ -90,6 +97,16 @@ class Layout:
         if W < 800 or H < 500:
             raise Abort('window_small', f'微信窗口太小（{W}x{H}）')
         chat_bg = img.px(W - 12, H - 12)           # bottom-right corner: input box background
+        # The dark theme draws the input box in (almost) the chat panel's colour, under a separator line. The light
+        # theme draws it as a vertical gradient (250 -> 244 -> 250) with no line, so the corner is not the panel's
+        # colour there: the panel is then the commonest colour down the right edge, and the box is found from the
+        # bottom up (below). The dark theme keeps exactly its old reading.
+        self.light = False
+        # (sampled high up: a long paste can grow the light gradient box over the lower part of the right edge)
+        panel = _commonest(img.px(W - 12, yy) for yy in range(H // 12, H // 4, 2))
+        if panel and sum(panel) > 3 * 128:          # a light panel: the light theme
+            self.light = True
+            input_bg, chat_bg = chat_bg, panel
         # chat panel: from the right, along the header row, until the colour changes for good
         y = 0
         for yy in range(2, 200):                   # first row with the chat background = top of the header
@@ -139,9 +156,30 @@ class Layout:
         self.header_bottom = next((yy for yy in range(self.header_top + 20, H // 3) if _hline(img, yy, x0, x1, chat_bg)), 0)
         # input box top edge: the first full-width line in the lower half (a focused box also has a bottom edge;
         # message bubbles never span the panel)
-        sep = next((yy for yy in range(H // 2, H - 4) if _hline(img, yy, x0, x1, chat_bg)), 0)
-        while sep and _hline(img, sep + 1, x0, x1, chat_bg):
-            sep += 1
+        sep = 0
+        if not self.light:
+            # from just under the title bar, not from half way down: a long paste grows the box upwards, and in a
+            # short window (1554x662) its top edge is then above the middle. A box must be at least 60 px tall
+            # (the line found otherwise is its bottom edge).
+            start = (self.header_bottom + 20) if self.header_bottom else H // 2
+            for yy in range(start, H - 4):
+                if _hline(img, yy, x0, x1, chat_bg):
+                    top = yy
+                    while _hline(img, top + 1, x0, x1, chat_bg):
+                        top += 1
+                    if H - top >= 60:
+                        sep = top
+                        break
+        else:
+            # light theme: the box is the gradient at the bottom; its top is the first row (going up the right edge
+            # from the bottom) that is exactly the panel's colour again. Messages keep a gap above the box.
+            yy = H - 30
+            while yy > H // 3 and _dist(img.px(W - 12, yy), chat_bg) > 0:
+                yy -= 1
+            if H // 3 < yy < H - 60:
+                sep = yy
+        if self.light:
+            self.chat_bg = input_bg                 # has_ink looks inside the box: compare with the box's own colour
         self.chat_open = bool(self.header_top + 40 <= self.header_bottom <= self.header_top + 200 and sep)
         self.input_top = sep + 3 if sep else 0
 

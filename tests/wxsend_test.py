@@ -71,6 +71,47 @@ try:
     png = img.crop(0, 0, 40, 30).png()
     check('png writer', png[:8] == b'\x89PNG\r\n\x1a\n' and b'IEND' in png)
 
+    # ---- the light theme: panel 250, input box a gradient with no separator line (as on the cloud WeChat 12-11)
+    def lighten(im):
+        m = {CHATBG: (250, 250, 250), TITLEBAR: (237, 237, 237), LISTBG: (232, 232, 232), SEARCHBG: (222, 222, 222),
+             LINE: (240, 240, 240), INK: (30, 30, 30)}
+        out = bytearray(im.rgb)
+        for y in range(im.h):
+            for x in range(im.w):
+                p = im.px(x, y)
+                if x >= LIST_R and y >= INPUT_LINE and p in (CHATBG, INPUTLINE):
+                    d = min((y - INPUT_LINE) // 4, (im.h - 1 - y) // 4, 6)   # 250 at the edges, 244 inside, gently
+                    c = (250 - d,) * 3
+                else:
+                    c = m.get(p, p)
+                i = (y * im.w + x) * 3
+                out[i:i + 3] = bytes(c)
+        return wxgui.Image(im.w, im.h, bytes(out))
+    fl = FakeWeChat()
+    dlay = wxsend.Layout(fl.image(1))
+    llay = wxsend.Layout(lighten(fl.image(1)))
+    check('light theme: recognised as light, dark is not', llay.light and not dlay.light)
+    check('light theme: same layout as dark', (llay.list_right, llay.header_top, llay.header_bottom, llay.sidebar_right, llay.chat_open)
+          == (dlay.list_right, dlay.header_top, dlay.header_bottom, dlay.sidebar_right, True), (vars(llay), vars(dlay)))
+    check('light theme: input box top found from the gradient', abs(llay.input_top - dlay.input_top) <= 4, (llay.input_top, dlay.input_top))
+    check('light theme: empty box has no ink', not wxsend.has_ink(lighten(fl.image(1)), llay.input_box, llay.chat_bg))
+    fl.inputs['小王'] = 'x'
+    check('light theme: typed text is ink', wxsend.has_ink(lighten(fl.image(1)), llay.input_box, llay.chat_bg))
+
+    # ---- a long paste in a short window: the input box's top edge is above the middle of the window
+    def raise_box(im, top):
+        out = bytearray(im.rgb)
+        for y in range(top, INPUT_LINE + 2):
+            for x in range(LIST_R, im.w):
+                p = CHATBG
+                if y == top and LIST_R + 20 <= x < im.w - 20:
+                    p = INPUTLINE
+                i = (y * im.w + x) * 3
+                out[i:i + 3] = bytes(p)
+        return wxgui.Image(im.w, im.h, bytes(out))
+    hlay = wxsend.Layout(raise_box(FakeWeChat().image(1), 300))
+    check('input box above the middle (short window, long paste): top found', hlay.chat_open and hlay.input_top == 303, hlay.input_top)
+
     # ---- a cloud WeChat restarted at a smaller scale (1.25x instead of 2x: popup 460 px wide, not 700)
     def shrink(im, k):
         w2, h2 = int(im.w * k), int(im.h * k)
