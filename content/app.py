@@ -11,7 +11,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'ven
 import base64
 import runenv, ctx, wxdb, media, apikeys, keys as keymod, tg, tgbot, proxyctl, sendq, upload
 from urllib.parse import unquote
-from api import BOTFATHER, api, api_send, wx_enqueue, wx_enqueue_file, wx_file_check, wx_verify_loop, wechat_watch_loop, draft_create, draft_dismiss, draft_edit, draft_get, draft_version, draft_list, help_text, tg_reply, wait_new
+from api import BOTFATHER, api, api_send, wx_enqueue, wx_enqueue_file, wx_file_check, wx_verify_loop, draft_create, draft_dismiss, draft_edit, draft_get, draft_version, draft_list, help_text, tg_reply, wait_new
 from ctx import STATE, VAR, WECHAT, db, init_store, log
 from pages import base_url, can_compose, chat, do_refresh, nonce_fresh, nonce_release, sendq_html, home, keys_page, older_page, page, ping_version, settings_page, sync_part, tg_home, tgsearch_page
 from wechat import VOICES, account_dir, ingest_loop
@@ -732,7 +732,6 @@ def main():
     signal.signal(signal.SIGINT, stop)
     threading.Thread(target=ingest_loop, args=(K,), daemon=True).start()
     threading.Thread(target=wx_verify_loop, daemon=True, name='wxverify').start()
-    threading.Thread(target=wechat_watch_loop, daemon=True, name='wxwatch').start()
     ctx.BOTS.start()
     bind = runenv.bind_host()
     port = int(os.environ.get('PORT', 3000))

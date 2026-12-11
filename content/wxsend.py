@@ -20,7 +20,7 @@ import os, re, shutil, subprocess, sys, tempfile, time, unicodedata
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import sendq
 import wxgui
-from wxgui import XError
+from wxgui import XError, OffScreen
 
 TESS_LANG = 'chi_sim+eng'
 
@@ -89,12 +89,15 @@ def _hline(img, y, x0, x1, bg):
     return sum(1 for x in xs if _dist(img.px(x, y), c) <= 6) >= 0.9 * len(xs)
 
 
+SIDEBAR_REF = 123      # width of WeChat's left sidebar at 2x (Xft.dpi 192), the scale every Layout distance is given at
+
+
 class Layout:
     """Regions of WeChat's main window (device pixels), found on a screenshot. Raises Abort when it does not
     look like the main chat view."""
     def __init__(self, img):
         W, H = img.w, img.h
-        if W < 800 or H < 500:
+        if W < 400 or H < 300:
             raise Abort('window_small', f'微信窗口太小（{W}x{H}）')
         chat_bg = img.px(W - 12, H - 12)           # bottom-right corner: input box background
         # The dark theme draws the input box in (almost) the chat panel's colour, under a separator line. The light
@@ -127,7 +130,7 @@ class Layout:
             if x > 100:
                 stops.append(x)
         self.list_right = (min(stops) if stops else 100) + 1
-        if not (300 <= self.list_right <= W - 400):
+        if not (150 <= self.list_right <= W - 200):
             raise Abort('layout', f'没找到会话列表和聊天区的分界（x={self.list_right}）')
         # left sidebar: along a row just below the title strip (above the search box)
         row2 = self.header_top + 6
@@ -136,24 +139,28 @@ class Layout:
         while x > 2 and _dist(img.px(x, row2), list_bg) <= 6:
             x -= 1
         self.sidebar_right = x + 1
-        if not (40 <= self.sidebar_right <= self.list_right - 200):
+        if not (20 <= self.sidebar_right <= self.list_right - 100):
             raise Abort('layout', '没找到左侧栏')
+        # WeChat's scale: the left sidebar has a fixed width in WeChat's own units (123 px at 2x). Every distance
+        # below is a 2x measurement multiplied by it, so the same reading holds at 1x, 1.25x, 2x...
+        self.scale = min(1.6, max(0.4, self.sidebar_right / SIDEBAR_REF))
+        S = self.S
         # search box: below the title strip in the list column, a band of a different colour
-        sx = self.sidebar_right + 60
+        sx = self.sidebar_right + S(60)
         yy = self.header_top
-        while yy < self.header_top + 150 and _dist(img.px(sx, yy), list_bg) <= 6:
+        while yy < self.header_top + S(150) and _dist(img.px(sx, yy), list_bg) <= 6:
             yy += 1
         top = yy
-        while yy < top + 120 and _dist(img.px(sx, yy), list_bg) > 6:
+        while yy < top + S(120) and _dist(img.px(sx, yy), list_bg) > 6:
             yy += 1
-        if not (20 <= yy - top <= 100):
+        if not (S(20) <= yy - top <= S(100)):
             raise Abort('layout', '没找到搜索框')
-        self.search = (self.sidebar_right + 20, top, self.list_right - 20, yy)
+        self.search = (self.sidebar_right + S(20), top, self.list_right - S(20), yy)
         self.chat_bg = chat_bg
         self.W, self.H = W, H
         # the chat itself (absent when no chat is open): title bar line and the input box's top edge
-        x0, x1 = self.list_right + 40, W - 40
-        self.header_bottom = next((yy for yy in range(self.header_top + 20, H // 3) if _hline(img, yy, x0, x1, chat_bg)), 0)
+        x0, x1 = self.list_right + S(40), W - S(40)
+        self.header_bottom = next((yy for yy in range(self.header_top + S(20), H // 3) if _hline(img, yy, x0, x1, chat_bg)), 0)
         # input box top edge: the first full-width line in the lower half (a focused box also has a bottom edge;
         # message bubbles never span the panel)
         sep = 0
@@ -161,27 +168,31 @@ class Layout:
             # from just under the title bar, not from half way down: a long paste grows the box upwards, and in a
             # short window (1554x662) its top edge is then above the middle. A box must be at least 60 px tall
             # (the line found otherwise is its bottom edge).
-            start = (self.header_bottom + 20) if self.header_bottom else H // 2
+            start = (self.header_bottom + S(20)) if self.header_bottom else H // 2
             for yy in range(start, H - 4):
                 if _hline(img, yy, x0, x1, chat_bg):
                     top = yy
                     while _hline(img, top + 1, x0, x1, chat_bg):
                         top += 1
-                    if H - top >= 60:
+                    if H - top >= S(60):
                         sep = top
                         break
         else:
             # light theme: the box is the gradient at the bottom; its top is the first row (going up the right edge
             # from the bottom) that is exactly the panel's colour again. Messages keep a gap above the box.
-            yy = H - 30
+            yy = H - S(30)
             while yy > H // 3 and _dist(img.px(W - 12, yy), chat_bg) > 0:
                 yy -= 1
-            if H // 3 < yy < H - 60:
+            if H // 3 < yy < H - S(60):
                 sep = yy
         if self.light:
             self.chat_bg = input_bg                 # has_ink looks inside the box: compare with the box's own colour
-        self.chat_open = bool(self.header_top + 40 <= self.header_bottom <= self.header_top + 200 and sep)
+        self.chat_open = bool(self.header_top + S(40) <= self.header_bottom <= self.header_top + S(200) and sep)
         self.input_top = sep + 3 if sep else 0
+
+    def S(self, v):
+        """A distance measured at 2x, at this window's scale."""
+        return int(round(v * self.scale))
 
     def need_chat(self):
         if not self.chat_open:
@@ -190,28 +201,31 @@ class Layout:
     @property
     def title_box(self):
         self.need_chat()
-        return (self.list_right + 12, self.header_top + 4, self.W - 270, self.header_bottom - 2)
+        S = self.S
+        return (self.list_right + S(12), self.header_top + S(4), self.W - S(270), self.header_bottom - S(2))
 
     @property
     def search_text_box(self):
         x0, y0, x1, y1 = self.search
-        return (x0 + 46, y0 + 2, x1 - 70, y1 - 2)
+        S = self.S
+        return (x0 + S(46), y0 + S(2), x1 - S(70), y1 - S(2))
 
     @property
     def search_click(self):
         x0, y0, x1, y1 = self.search
-        return ((x0 + x1) // 2 - 40, (y0 + y1) // 2)
+        return ((x0 + x1) // 2 - self.S(40), (y0 + y1) // 2)
 
     @property
     def input_box(self):
         self.need_chat()
         # text area only: the bottom ~38% holds the toolbar (emoji, files...) and the 发送 button once it has focus
-        return (self.list_right + 24, self.input_top + 4, self.W - 170, self.input_top + int((self.H - self.input_top) * 0.6))
+        S = self.S
+        return (self.list_right + S(24), self.input_top + S(4), self.W - S(170), self.input_top + int((self.H - self.input_top) * 0.6))
 
     @property
     def input_click(self):
         x0, y0, x1, y1 = self.input_box
-        return ((x0 + x1) // 2, min(y0 + 60, (y0 + y1) // 2))
+        return ((x0 + x1) // 2, min(y0 + self.S(60), (y0 + y1) // 2))
 
 
 def has_ink(img, box, bg, min_cols=2):
@@ -241,14 +255,15 @@ def send_button(img, lay):
     ty = lay.input_box[3]
     xs, ys = [], []
     for y in range(ty, lay.H - 2, 2):
-        for x in range(max(lay.list_right, lay.W - 480), lay.W - 2, 2):
+        for x in range(max(lay.list_right, lay.W - lay.S(480)), lay.W - 2, 2):
             if _green(img.px(x, y)):
                 xs.append(x); ys.append(y)
     if not xs:
         return None
     x0, x1, y0, y1 = min(xs), max(xs) + 1, min(ys), max(ys) + 1
     w, h = x1 - x0, y1 - y0
-    if not (40 <= w <= 300 and 24 <= h <= 110 and x1 >= lay.W - 200):
+    S = lay.S
+    if not (S(40) <= w <= S(300) and S(24) <= h <= S(110) and x1 >= lay.W - S(200)):
         return None
     if len(xs) < 0.7 * ((w + 1) // 2) * ((h + 1) // 2):       # mostly filled (rounded corners, white text)
         return None
@@ -603,7 +618,36 @@ class Sender:
                     break
         if not w:
             raise Abort('no_window', '没找到微信主窗口（未登录或窗口被最小化/关闭）')
+        self._reach(w)
         return w
+
+    def _reach(self, win):
+        """The whole window inside one screen, where the pointer can reach every point of it: a client can leave it
+        partly outside (moved, a monitor removed). Moved into the screen it overlaps most if needed; Abort when it
+        does not fit in any (12-11: a window half left of the monitor at x=816 got clicks clamped onto the chat list)."""
+        g = self.g
+        x, y, w, h = g.rect(win)
+        mons = g.monitors()
+        def inside(m):
+            return m[0] <= x and m[1] <= y and x + w <= m[0] + m[2] and y + h <= m[1] + m[3]
+        if not mons or any(inside(m) for m in mons):
+            # (no screen list: the pointer check in every click still refuses a point it cannot reach)
+            return
+        def overlap(m):
+            return max(0, min(x + w, m[0] + m[2]) - max(x, m[0])) * max(0, min(y + h, m[1] + m[3]) - max(y, m[1]))
+        fits = [m for m in mons if w <= m[2] and h <= m[3]]
+        if not fits:
+            raise Abort('offscreen', f'微信窗口（{w}x{h}）比每块屏幕都大，有一部分点不到，没有操作')
+        m = max(fits, key=overlap)
+        nx, ny = min(max(x, m[0]), m[0] + m[2] - w), min(max(y, m[1]), m[1] + m[3] - h)
+        self.log(f'sender: window partly off the screen at ({x},{y}) {w}x{h}, moving it to ({nx},{ny})')
+        g.move(win, nx, ny)
+        for _ in range(10):
+            self.sleep(0.3)
+            x, y, w, h = g.rect(win)
+            if inside(m):
+                return
+        raise Abort('offscreen', f'微信窗口有一部分在屏幕外，挪到 ({nx},{ny}) 没有成功（现在在 ({x},{y})），没有操作')
 
     def _look(self, win):
         img = self.g.image(win)
@@ -982,13 +1026,16 @@ find_wechat = wxgui.wechat_pid      # tests replace it
 WX_CHECK_SECS = 5
 
 
-def _wechat_running(now=None, find=None):
+def _wechat_running(now=None, find=None, log=None):
     """Is the cloud WeChat's process there? Looked up every WX_CHECK_SECS and reported to sendq (the API refuses
-    new jobs while it is down, and the app tells the user once)."""
+    new jobs while it is down, and the change is logged once)."""
     now = now or time.time()
     if now - _WX['t'] >= WX_CHECK_SECS or _WX['running'] is None:
         _WX['t'] = now
+        was = _WX['running']
         _WX['running'] = bool((find or find_wechat)())
+        if log and _WX['running'] != was:           # one line per change, never one per check
+            log('sender: cloud WeChat', 'running' if _WX['running'] else 'NOT running (jobs refused until it is back)')
         try:
             sendq.write_wechat_state(_WX['running'], now)
         except OSError:
@@ -1005,7 +1052,7 @@ def _one(log, connect, paused):
         pass
     if paused():                      # gdb holds WeChat while a new passphrase is captured
         time.sleep(2); return
-    running = _wechat_running()
+    running = _wechat_running(log=log)
     job = sendq.claim()
     if not job:
         time.sleep(1); return
@@ -1035,6 +1082,13 @@ def _one(log, connect, paused):
     except Abort as e:
         log('sender: job', job['id'], 'stopped:', e.code, e.note)
         sendq.fail(job['id'], e.code, e.note)
+    except OffScreen as e:
+        # the click was refused before pressing: nothing happened there
+        log('sender: job', job['id'], 'stopped: offscreen', e)
+        if phase.get('enter'):
+            sendq.mark_uncertain(job['id'], f'点「发送」时{e}；按理没有发出，但不确定，不会重发')
+        else:
+            sendq.fail(job['id'], 'offscreen', f'{e}，没有发送')
     except Exception as e:
         if phase.get('enter'):
             sendq.mark_uncertain(job['id'], f'点「发送」前后出错：{e}；不确定是否发出，不会重发')

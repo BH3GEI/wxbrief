@@ -609,41 +609,6 @@ def wx_find_sent(r):
         c.close()
 
 
-WECHAT_ALERT_SECS = 60     # down this long before the user is told (a WeChat restart takes a few seconds)
-
-
-def wechat_watch_step(state, st, send, now=None):
-    """One check. st: {'alerted': bool}. Down for WECHAT_ALERT_SECS -> one message; back after an alert -> one message.
-    Returns the text sent, or None."""
-    import time as _t
-    now = now or _t.time()
-    running = state.get('running')
-    if running is False and not st.get('alerted') and now - float(state.get('since') or now) >= WECHAT_ALERT_SECS:
-        hhmm = _t.strftime('%H:%M', _t.localtime(float(state.get('since') or now)))
-        text = (f'【brief】懒猫上的云微信从 {hhmm} 起没有在运行（应用已退出或崩溃），微信代发已暂停：'
-                '/api/send 会直接返回 wechat_not_running，不会排队。请在懒猫里重新打开「云微信」。')
-        send(text); st['alerted'] = True
-        return text
-    if running is True and st.get('alerted'):
-        text = '【brief】云微信已恢复运行，微信代发恢复。'
-        send(text); st['alerted'] = False
-        return text
-    return None
-
-
-def wechat_watch_loop():
-    """Lazycat only (the sender reports WeChat's state): message the user's Saved Messages when WeChat is down."""
-    import time as _t
-    st = {'alerted': False}
-    while True:
-        try:
-            if runenv.LAZYCAT and ctx.TGS:
-                wechat_watch_step(sendq.wechat_state(), st, lambda t: ctx.TGS.send_direct('tg:me', t))
-        except Exception as e:
-            ctx.log('wechat watch error', e)
-        _t.sleep(15)
-
-
 def wx_verify_loop():
     """While a job waits for confirmation, read WeChat's database every second (the ingest loop is woken up)."""
     from ctx import INGEST_NOW

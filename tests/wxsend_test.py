@@ -72,21 +72,6 @@ try:
     check('png writer', png[:8] == b'\x89PNG\r\n\x1a\n' and b'IEND' in png)
 
     # ---- the light theme: panel 250, input box a gradient with no separator line (as on the cloud WeChat 12-11)
-    def lighten(im):
-        m = {CHATBG: (250, 250, 250), TITLEBAR: (237, 237, 237), LISTBG: (232, 232, 232), SEARCHBG: (222, 222, 222),
-             LINE: (240, 240, 240), INK: (30, 30, 30)}
-        out = bytearray(im.rgb)
-        for y in range(im.h):
-            for x in range(im.w):
-                p = im.px(x, y)
-                if x >= LIST_R and y >= INPUT_LINE and p in (CHATBG, INPUTLINE):
-                    d = min((y - INPUT_LINE) // 4, (im.h - 1 - y) // 4, 6)   # 250 at the edges, 244 inside, gently
-                    c = (250 - d,) * 3
-                else:
-                    c = m.get(p, p)
-                i = (y * im.w + x) * 3
-                out[i:i + 3] = bytes(c)
-        return wxgui.Image(im.w, im.h, bytes(out))
     fl = FakeWeChat()
     dlay = wxsend.Layout(fl.image(1))
     llay = wxsend.Layout(lighten(fl.image(1)))
@@ -130,6 +115,42 @@ try:
     check('small scale: 功能 disc row found', len(fs) == len(fb) == 1 and abs(fs[0]['click'][1] - fb[0]['click'][1] * k) <= 3,
           (fb, fs))
     check('the 2x popup reads as scale 1', rb['scale'] == 1 and fb[0]['scale'] == 1)
+    # ---- the whole send at other scales, in the light theme, and with the window somewhere else on the screen
+    for k in (0.7, 1.3):
+        for light in (False, True):
+            f = FakeWeChat(current='小王'); f.k = k; f.light = light; f.origin = (613, 247)
+            lk = wxsend.Layout(f.image(1))
+            check(f'scale {k} light={light}: layout scale read from the sidebar', abs(lk.scale - 75 * k / wxsend.SIDEBAR_REF) < 0.02
+                  and lk.chat_open and lk.light == light, vars(lk))
+            r = run(f, '程思哲', text='缩放测试')
+            check(f'scale {k} light={light}, window moved: opened, checked and sent', r[0] == 'submitted'
+                  and f.sent == [('程思哲', '缩放测试')], r)
+    f = FakeWeChat(current='小王'); f.origin = (900, 300); f.pop_rect = (100, 100, PW, PH)
+    r = run(f, '程思哲'); check('window moved on the screen: sent', r[0] == 'submitted' and f.sent == [('程思哲', '你好，测试')], r)
+    f.origin = (20, 40)
+    r = run(f, '小王', text='再来'); check('window moved again between two jobs: sent', r[0] == 'submitted' and f.sent[-1] == ('小王', '再来'), r)
+    # a window partly outside the screen area the pointer can reach (12-11: moved left of the monitor at x=816)
+    f = FakeWeChat(current='小王'); f.origin = (300, 200); f.reach = (816, 0, 4656, 2160)
+    r = run(f, '程思哲')
+    check('window partly out of reach: moved back in, then sent', r[0] == 'submitted' and f.moves == [(816, 200)]
+          and f.sent == [('程思哲', '你好，测试')], (r, f.moves))
+    # two screens side by side (as the Mac client 12-11: 816..3840 and 3840..7680): moved into the one it overlaps most
+    f = FakeWeChat(current='小王'); f.origin = (3500, 100); f.reach = (816, 0, 7680, 4320)
+    f.screens = [(816, 0, 3024, 1964), (3840, 0, 3840, 4320)]
+    r = run(f, '程思哲')
+    check('window across two screens: moved fully into one, then sent', r[0] == 'submitted' and f.moves == [(3840, 100)], (r, f.moves))
+    f = FakeWeChat(current='小王'); f.reach = (100, 0, 1000, 2160)       # narrower than the window
+    r = run(f, '程思哲')
+    check('window wider than the reachable area: refused, nothing clicked', r[:2] == ('abort', 'offscreen') and f.sent == []
+          and f.current == '小王' and f.search == '', r)
+    f = FakeWeChat(current='小王'); f.reach = (0, 0, W, H)
+    try:
+        f.click(1, W + 50, 10); check('click outside the reachable area refused', False)
+    except wxgui.OffScreen:
+        check('click outside the reachable area refused (no button pressed)', f.popup_open is False and f.sent == [])
+    f = FakeWeChat(current='小王'); f.k = 0.7; f.popup_flicker = 'always'
+    r = run(f, '程思哲'); check('scale 0.7, result list never still: refused', r[:2] == ('abort', 'search_changed') and f.sent == [], r)
+
     g = bytearray([0, 100, 200, 50])
     check('OCR doubling', list(wxsend._double(g, 2, 2))[:4] == [0, 50, 100, 100])
 
@@ -589,19 +610,16 @@ try:
     wxsend.find_wechat = lambda: 4242; wxsend._WX['t'] = 0
     wxsend._wechat_running()
     check('sender reported WeChat back', sendq.wechat_state()['running'] is True)
-    # the user is told once after a minute down, and once when it is back
+    # no message to anyone: a change of state is logged once, repeated checks log nothing
     import api
-    sent_tg, st = [], {'alerted': False}
-    now = time.time()
-    check('no alert in the first minute', api.wechat_watch_step({'running': False, 'since': now - 30}, st, sent_tg.append, now) is None)
-    api.wechat_watch_step({'running': False, 'since': now - 61}, st, sent_tg.append, now)
-    api.wechat_watch_step({'running': False, 'since': now - 120}, st, sent_tg.append, now)
-    check('one alert while down', len(sent_tg) == 1 and 'wechat_not_running' in sent_tg[0], sent_tg)
-    api.wechat_watch_step({'running': None}, st, sent_tg.append, now)
-    check('unknown state sends nothing', len(sent_tg) == 1)
-    api.wechat_watch_step({'running': True, 'since': now}, st, sent_tg.append, now)
-    api.wechat_watch_step({'running': True, 'since': now}, st, sent_tg.append, now)
-    check('one recovery note', len(sent_tg) == 2 and '恢复' in sent_tg[1], sent_tg)
+    check('no Telegram alert code left', not hasattr(api, 'wechat_watch_step') and not hasattr(api, 'wechat_watch_loop'))
+    lines = []
+    wxsend._WX.update(t=0, running=None)
+    for i, up in enumerate([True, True, False, False, False, True, True]):
+        wxsend._wechat_running(now=1000 + 10 * i, find=(lambda u=up: 4242 if u else None), log=lambda *a: lines.append(' '.join(map(str, a))))
+    check('state changes logged once each (up, down, up), nothing else', len(lines) == 3 and 'NOT running' in lines[1]
+          and 'NOT' not in lines[2], lines)
+    wxsend.find_wechat = lambda: 4242; wxsend._WX.update(t=0, running=True)
 
     # ---- the sender loop (fake window), restart recovery
     os.remove(sendq.PATH)
