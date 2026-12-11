@@ -86,17 +86,20 @@ class Layout:
         W, H = img.w, img.h
         if W < 800 or H < 500:
             raise Abort('window_small', f'微信窗口太小（{W}x{H}）')
-        chat_bg = img.px(W - 12, H - 40)           # bottom-right area: input box background
+        # Dominant color along the right margin of the chat pane (immune to disabled Send button / input box shading)
+        from collections import Counter
+        margin_x = W - 8
+        chat_bg = Counter(img.px(margin_x, yy) for yy in range(40, H - 100, 10)).most_common(1)[0][0]
         # chat panel: from the right, along the header row, until the colour changes for good
         y = 0
         for yy in range(2, 200):                   # first row with the chat background = top of the header
-            if _dist(img.px(W - 12, yy), chat_bg) <= 6:
+            if _dist(img.px(margin_x, yy), chat_bg) <= 6:
                 y = yy; break
         if not y:
             raise Abort('layout', '没找到聊天区（不是聊天界面？）')
         self.header_top = y
         row = self.header_top + 8
-        x = W - 12
+        x = margin_x
         while x > 100 and _dist(img.px(x, row), chat_bg) <= 6:
             x -= 1
         self.list_right = x + 1
