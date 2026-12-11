@@ -387,7 +387,8 @@ def first_line(text):
 
 
 # ---------------- OCR ----------------
-OCR_MIN_H = 48         # crops lower than this (one line at under ~2x scale) are doubled before OCR
+OCR_MIN_H = 72         # crops lower than this are doubled before OCR: at 1.25x the title bar crop is 53 px and
+                       # reads 程思哲 as 程怡唐 unless doubled; at 2x it is about 88 px
 
 
 def _double(g, w, h):
