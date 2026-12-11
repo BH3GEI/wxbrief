@@ -59,8 +59,8 @@ def name_matches(got, want):
 
 
 def title_name(ocr_text):
-    """The chat name from the title bar text: groups end in '(member count)'."""
-    t = unicodedata.normalize('NFKC', (ocr_text or '').strip())
+    """The chat name from the title bar text: take first line only (ignore group notice subtitle) and drop '(member count)'."""
+    t = unicodedata.normalize('NFKC', first_line(ocr_text))
     t = re.sub(r'\s*\(\s*\d+\s*\)\s*$', '', t)
     return norm_name(t)
 
@@ -319,10 +319,53 @@ def _upscale2x(g, w, h):
 
 
 # ---------------- OCR ----------------
+def _qwen_ocr(img):
+    """Optional local Qwen4 Vision OCR (when QWEN_OCR_URL is set); far more accurate than Tesseract on 1x-DPI CJK."""
+    url = os.environ.get('QWEN_OCR_URL', '').strip()
+    if not url:
+        return None
+    import base64, json, urllib.request
+    key = os.environ.get('QWEN_OCR_KEY', '').strip()
+    if not key and os.path.exists('/data2/maya/b12/api_key'):
+        key = open('/data2/maya/b12/api_key').read().strip()
+    model = os.environ.get('QWEN_OCR_MODEL', 'qwen4-35b-a3b')
+    b64 = base64.b64encode(img.png()).decode('ascii')
+    payload = {
+        'model': model,
+        'temperature': 0,
+        'max_tokens': 64,
+        'messages': [{
+            'role': 'user',
+            'content': [
+                {'type': 'text', 'text': '精确抄写图片中的文字，原样输出，不要任何解释、标点修饰或多余换行。'},
+                {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,' + b64}},
+            ],
+        }],
+    }
+    req = urllib.request.Request(
+        url.rstrip('/') + '/chat/completions',
+        data=json.dumps(payload).encode('utf-8'),
+        headers={'Authorization': f'Bearer {key}', 'Content-Type': 'application/json'},
+        method='POST',
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    for attempt in range(2):
+        try:
+            with opener.open(req, timeout=20) as r:
+                d = json.loads(r.read().decode('utf-8'))
+                return (d['choices'][0]['message'].get('content') or '').strip()
+        except Exception:
+            if attempt == 0:
+                time.sleep(1.0)
+    return None
+
+
 def tesseract(img, psm=None):
-    """OCR with tesseract (chi_sim+eng): one line, or a block (psm 6) when the crop is tall.
-    Dark backgrounds use max-channel + invert; light backgrounds use min-channel so green matched
-    text stays dark and high-contrast. Small 1x-DPI crops are upscaled 2x."""
+    """OCR with local Qwen4 Vision (if configured) or Tesseract (chi_sim+eng) fallback."""
+    if os.environ.get('QWEN_OCR_URL'):
+        qres = _qwen_ocr(img)
+        if qres is not None:
+            return qres
     psm = psm or ('6' if img.h > 100 else '7')
     n = img.w * img.h
     g_max = bytearray(n)
