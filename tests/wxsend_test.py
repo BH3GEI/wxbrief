@@ -183,7 +183,11 @@ try:
 
     f = FakeWeChat(current='小王'); f.popup_flicker = True
     r = run(f, '程思哲')
-    check('result list changed between read and click: aborted', r[:2] == ('abort', 'search_changed') and f.current == '小王', r)
+    check('result list still loading at the first look: waits until it holds still, then sends',
+          r[0] == 'submitted' and f.sent == [('程思哲', '你好，测试')], r)
+    f = FakeWeChat(current='小王'); f.popup_flicker = 'always'
+    r = run(f, '程思哲')
+    check('result list never holds still: aborted, nothing opened', r[:2] == ('abort', 'search_changed') and f.current == '小王' and f.sent == [], r)
 
     f = FakeWeChat(current='小王'); f.hidden = True
     r = run(f, '程思哲')

@@ -160,7 +160,10 @@ class FakeWeChat:
             if self.group2:
                 rect(72, GROW2[0], 140, GROW2[1], (120, 150, 200))
                 rect(200, 578, 204, 582, M_GNAME2)
-        if self.popup_flicker:
+        if self.popup_flicker == 'always':                         # never settles: a different picture each look
+            self._flicks = getattr(self, '_flicks', 0) + 1
+            rect(170, 140, 200, 150, (90 + self._flicks % 2 * 40,) * 3)
+        elif self.popup_flicker:
             self.popup_flicker = False
             rect(170, 140, 200, 150, (90, 90, 90))
         return wxgui.Image(PW, PH, bytes(px))

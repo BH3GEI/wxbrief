@@ -481,6 +481,7 @@ def tesseract(img, psm=None):
 # Such a window is let through only when it is small, sits in the lower half of the main window and is clear of the
 # button; anything else (search results, a dialog, a big panel) still stops the send.
 POP_MAX_W, POP_MAX_H = 0.45, 0.40      # of the main window
+SEARCH_LOOKS = 8     # looks at the search popup, 0.6 s apart, until the first row holds still
 PASTE_LOOKS = 4                         # looks at the window after a paste before giving up on the 发送 button
 POP_BTN_MARGIN = 12                     # px around the button's centre that must be free
 
@@ -710,18 +711,26 @@ class Sender:
                 self.g.key('ctrl', 'a'); self.sleep(0.4); self.g.key('backspace'); self.sleep(0.3)
             raise Abort('search_failed', '粘贴会话名后没有出现搜索结果，已停止')
         pimg = row = None
-        for _ in range(5):                      # the popup is rebuilt while results load: take a settled one
+        prev = None
+        # the popup is rebuilt while results load (right after a WeChat restart the first search changed between
+        # reading and clicking): take a row only when two looks in a row show the same pixels
+        for _ in range(SEARCH_LOOKS):
             self.sleep(0.6)
-            pop = self.g.popup(win)
-            if not pop:
+            p = self.g.popup(win)
+            if not p:
                 continue
             try:
-                pimg = self.g.image(pop)
+                im = self.g.image(p)
             except XError:
                 continue
-            row = popup_row(pimg)
-            if row:
+            r = popup_row(im)
+            if not r:
+                continue
+            pop, pimg, row = p, im, r
+            seen = (p, tuple(r['box']), im.crop(*r['box']).rgb)
+            if seen == prev:
                 break
+            prev = seen
         if not row:
             self._clear_search()
             raise Abort('search_failed', '搜索结果里没找到高亮的第一项，已停止')
