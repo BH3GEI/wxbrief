@@ -443,6 +443,7 @@ def tesseract(img, psm=None):
 # Such a window is let through only when it is small, sits in the lower half of the main window and is clear of the
 # button; anything else (search results, a dialog, a big panel) still stops the send.
 POP_MAX_W, POP_MAX_H = 0.45, 0.40      # of the main window
+PASTE_LOOKS = 4                         # looks at the window after a paste before giving up on the 发送 button
 POP_BTN_MARGIN = 12                     # px around the button's centre that must be free
 
 
@@ -729,7 +730,14 @@ class Sender:
         """After the paste: the text is in the box, the title is still the chat, the 发送 button is there and free.
         Returns the button's centre and the layout read after the paste. Raises Abort."""
         self.sleep(0.8)
-        img, lay = self._look(win)
+        # a long paste grows the input box upwards (at 1.25x a 600-character text moved its top from 848 to 586 px);
+        # while WeChat is still laying it out the 发送 button can be missed. Only look again (nothing is pressed).
+        for i in range(PASTE_LOOKS):
+            img, lay = self._look(win)
+            if has_ink(img, lay.input_box, lay.chat_bg) and send_button(img, lay):
+                break
+            if i < PASTE_LOOKS - 1:
+                self.sleep(0.6)
         if not has_ink(img, lay.input_box, lay.chat_bg):
             raise Abort('paste_failed', '文字没有粘贴进输入框，没有发送')
         ok, got = self._title_ok(img, lay, want)
@@ -875,15 +883,23 @@ class Sender:
         self.sleep(1.2)
         note = None
         try:
+            # the box is found again on each look: a long paste had grown it upwards, and once sent it shrinks back,
+            # so the old box would now cover the message just sent (a false "not emptied")
+            def left_over(im):
+                try:
+                    lay2 = Layout(im)
+                except Abort:
+                    lay2 = lay
+                return has_ink(im, lay2.input_box, lay2.chat_bg)
             img = self.g.image(win)
             for _ in range(2):
-                if not has_ink(img, lay.input_box, lay.chat_bg):
+                if not left_over(img):
                     break
                 # a big attachment, or a long text on a slow (1.25x) cloud WeChat, takes a moment to leave the box
                 self.sleep(1.5)
                 img = self.g.image(win)
             shot = self.save_shot(img, job['id'])
-            if has_ink(img, lay.input_box, lay.chat_bg):
+            if left_over(img):
                 note = '点「发送」后输入框没有清空，可能没有发出（' + ('文件' if is_file else '文字') + '仍在输入框里）'
         except Exception as e:
             shot = None
