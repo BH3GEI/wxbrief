@@ -876,8 +876,11 @@ class Sender:
         note = None
         try:
             img = self.g.image(win)
-            if is_file and has_ink(img, lay.input_box, lay.chat_bg):
-                self.sleep(1.5)                 # a big attachment can take a moment to leave the box
+            for _ in range(2):
+                if not has_ink(img, lay.input_box, lay.chat_bg):
+                    break
+                # a big attachment, or a long text on a slow (1.25x) cloud WeChat, takes a moment to leave the box
+                self.sleep(1.5)
                 img = self.g.image(win)
             shot = self.save_shot(img, job['id'])
             if has_ink(img, lay.input_box, lay.chat_bg):
