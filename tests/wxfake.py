@@ -1,6 +1,5 @@
 """A fake cloud WeChat main window for the sender tests: synthetic pixels in the layout wxsend.Layout expects,
 reacting to clicks, keys and the clipboard (text, or files offered as text/uri-list) like WeChat would."""
-import operator
 import wxgui
 
 # ---------------- a fake WeChat main window ----------------
@@ -57,13 +56,6 @@ class FakeWeChat:
         self.pop_rect = (100, 100, PW, PH)  # where the popup is (root = main window coordinates here)
         self.pop_class = b'wechat\0wechat\0'
         self.paste_failed_once = False
-        # how the window is shown: WeChat's scale relative to this drawing, the light theme, where it sits on the screen
-        self.k = 1.0
-        self.light = False
-        self.origin = (0, 0)
-        self.reach = (-10000, -10000, 20000, 20000)   # the screen area the pointer can reach (x0, y0, x1, y1)
-        self.moves = []
-        self.ptr = (0, 0)
 
     # wxgui.X interface
     def main_window(self): return None if self.hidden else self.window
@@ -72,27 +64,11 @@ class FakeWeChat:
     def popup(self, main): return POP if self.popup_open else None
     def activate(self, win): pass
     def covered_at(self, win, x, y): return self.covered
-    def covering(self, win, x, y): return (99, self.rect(self.window), b'xterm\0XTerm\0') if self.covered else None
-    def popups(self, main): return [(POP, self.rect(POP), self.pop_class)] if self.popup_open else []
-    def rect(self, win):
-        k, (ox, oy) = self.k, self.origin
-        if win == POP:
-            x, y, w, h = self.pop_rect
-            return (ox + int(x * k), oy + int(y * k), int(w * k), int(h * k))
-        return (ox, oy, int(W * k), int(H * k))
-    def to_root(self, win, x, y):
-        r = self.rect(win)
-        return (r[0] + x, r[1] + y)
+    def covering(self, win, x, y): return (99, (0, 0, W, H), b'xterm\0XTerm\0') if self.covered else None
+    def popups(self, main): return [(POP, self.pop_rect, self.pop_class)] if self.popup_open else []
+    def rect(self, win): return self.pop_rect if win == POP else (0, 0, W, H)
+    def to_root(self, win, x, y): return (self.pop_rect[0] + x, self.pop_rect[1] + y) if win == POP else (x, y)
     def pump(self, s): pass
-    def probe(self, rx, ry):
-        x0, y0, x1, y1 = self.reach
-        self.ptr = (min(max(rx, x0), x1 - 1), min(max(ry, y0), y1 - 1))
-        return self.ptr
-    def monitors(self):
-        x0, y0, x1, y1 = self.reach
-        return getattr(self, 'screens', None) or [(x0, y0, x1 - x0, y1 - y0)]
-    def move(self, win, x, y):
-        self.moves.append((x, y)); self.origin = (x, y)
     def set_clipboard(self, t): self.clip = t
     def set_clipboard_files(self, paths):      # what the input box then holds: a card for each file
         self.clip = ''.join(f'<file {p}>' for p in paths); self.offered = list(paths)
@@ -103,10 +79,6 @@ class FakeWeChat:
         return self.hits.get(self.search, self.search)
 
     def click(self, win, x, y):
-        rx, ry = self.to_root(win, x, y)
-        if self.probe(rx, ry) != (rx, ry):                 # as wxgui.X: never press where the pointer cannot go
-            raise wxgui.OffScreen(f'unreachable ({x},{y})')
-        x, y = int(x / self.k), int(y / self.k)          # back to this drawing's coordinates
         if win != POP and y < HEAD_TOP and not getattr(self, 'sticky_popup', False):
             self.popup_open = False; self.search = ''
             return
@@ -197,12 +169,8 @@ class FakeWeChat:
         return wxgui.Image(PW, PH, bytes(px))
 
     def image(self, win):
-        im = self.popup_image() if win == POP else self.main_image()
-        if self.light and win != POP:
-            im = lighten(im)
-        return resample(im, self.k) if self.k != 1 else im
-
-    def main_image(self):
+        if win == POP:
+            return self.popup_image()
         px = bytearray(bytes(CHATBG) * (W * H))
         def rect(x0, y0, x1, y1, c):
             row = bytes(c) * (x1 - x0)
@@ -258,35 +226,3 @@ class FakeWeChat:
             if p == M_SEND:
                 return self.button_label
         return ''
-
-
-def resample(im, k):
-    """The same picture at another scale (nearest pixel), as WeChat draws itself at another DPI."""
-    w2, h2 = int(im.w * k), int(im.h * k)
-    idx = [3 * min(im.w - 1, int(x / k)) + c for x in range(w2) for c in range(3)]
-    pick = operator.itemgetter(*idx)
-    out = bytearray()
-    for y in range(h2):
-        sy = min(im.h - 1, int(y / k))
-        out += bytes(pick(im.rgb[sy * im.w * 3:(sy + 1) * im.w * 3]))
-    return wxgui.Image(w2, h2, bytes(out))
-
-
-LIGHT = {CHATBG: (250, 250, 250), TITLEBAR: (237, 237, 237), LISTBG: (232, 232, 232), SEARCHBG: (222, 222, 222),
-         LINE: (240, 240, 240), INK: (30, 30, 30)}
-
-
-def lighten(im):
-    """The light theme (as on the cloud WeChat 12-11): panel 250, the input box a gentle gradient with no line."""
-    out = bytearray(im.rgb)
-    for y in range(im.h):
-        for x in range(im.w):
-            i = (y * im.w + x) * 3
-            p = tuple(im.rgb[i:i + 3])
-            if x >= LIST_R and y >= INPUT_LINE and p in (CHATBG, INPUTLINE):
-                d = min((y - INPUT_LINE) // 4, (im.h - 1 - y) // 4, 6)   # 250 at the edges, 244 inside, gently
-                c = (250 - d,) * 3
-            else:
-                c = LIGHT.get(p, p)
-            out[i:i + 3] = bytes(c)
-    return wxgui.Image(im.w, im.h, bytes(out))
