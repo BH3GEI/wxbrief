@@ -847,7 +847,7 @@ class Bots:
         return path, mimetypes.guess_type(path)[0] or 'application/octet-stream', name
 
     def send_file(self, key, chat, name, data, text=''):
-        """Send a picture (shown inline) or any file into the key's own topic."""
+        """Send any file (pictures too, as documents) into the key's own topic."""
         t = self.get(chat)
         if not t:
             raise TGError('unknown_chat', '没有这个话题')
@@ -863,18 +863,18 @@ class Bots:
         if t.get('closed'):
             self._reopen(tid)
         d = self._load()
-        photo = (mimetypes.guess_type(name)[0] or '').startswith('image/') and not name.lower().endswith('.svg') and len(data) <= 10 * 1024 * 1024
+        # always a document, never sendPhoto (Yao 12-10): Telegram refuses some pictures as photos
+        # (PHOTO_INVALID_DIMENSIONS) and re-encodes the rest; a document arrives as it is
         fields = {'chat_id': d['group']['id'], 'message_thread_id': int(tid)}
         if text:
             shown, ents = tgmd.render(text)
             fields['caption'] = shown or text
             if ents:
                 fields['caption_entities'] = json.dumps(ents, ensure_ascii=False)
-        m = self.upload(d['bot']['token'], 'sendPhoto' if photo else 'sendDocument', fields, 'photo' if photo else 'document', name, data, self.proxy())
-        f = (m.get('photo') or [{}])[-1] if photo else (m.get('document') or {})
-        kept = (os.path.splitext(name)[0] + '.jpg') if photo else name      # Telegram re-encodes photos as JPEG
-        res = f"bot:{'img' if photo else 'file'}:{f.get('file_id', '')}:{kept.replace(':', '_')}"
-        mid = self._store(tid, m['message_id'], m.get('date') or int(self.now()), t['name'], (text + ' ' if text else '') + ('[图片]' if photo else f'[文件] {name}'), res)
+        m = self.upload(d['bot']['token'], 'sendDocument', fields, 'document', name, data, self.proxy())
+        f = m.get('document') or {}
+        res = f"bot:file:{f.get('file_id', '')}:{name.replace(':', '_')}"
+        mid = self._store(tid, m['message_id'], m.get('date') or int(self.now()), t['name'], (text + ' ' if text else '') + f'[文件] {name}', res)
         self.touch(chat)
         return {'status': 'sent', 'chat': chat, 'id': mid}
 

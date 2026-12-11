@@ -270,7 +270,7 @@ try:
     raw = urllib.request.urlopen(urllib.request.Request(base + ph[-1]['media']['url'], headers={'Authorization': 'Bearer ' + A['key']})).read()
     check('and the original comes down through the API (largest size)', raw == b'JPEG!' and ('getFile', {'file_id': 'BIGPHOTO'}) in api.calls)
     code, sf = call('/api/send_file', 'POST', {'chat': t1['chat'], 'name': 'chart.png', 'data': base64.b64encode(b'PNGDATA').decode(), 'text': '图表'})
-    check('the agent sends a picture into its topic', code == 200 and uploads[-1] == ('sendPhoto', 'photo', 'chart.png', b'PNGDATA', '图表'))
+    check('the agent sends a picture into its topic, as a document', code == 200 and uploads[-1] == ('sendDocument', 'document', 'chart.png', b'PNGDATA', '图表'))
     code, sf2 = call('/api/send_file', 'POST', {'chat': t1['chat'], 'name': 'report.pdf', 'data': base64.b64encode(b'%PDF').decode()})
     check('and any other file as a document', code == 200 and uploads[-1][:3] == ('sendDocument', 'document', 'report.pdf'))
     check('bad base64 is refused', call('/api/send_file', 'POST', {'chat': t1['chat'], 'name': 'x', 'data': '***'})[0] == 400)
