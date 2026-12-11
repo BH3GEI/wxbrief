@@ -70,6 +70,27 @@ try:
     png = img.crop(0, 0, 40, 30).png()
     check('png writer', png[:8] == b'\x89PNG\r\n\x1a\n' and b'IEND' in png)
 
+    # ---- a cloud WeChat restarted at a smaller scale (1.25x instead of 2x: popup 460 px wide, not 700)
+    def shrink(im, k):
+        w2, h2 = int(im.w * k), int(im.h * k)
+        out = bytearray()
+        for y in range(h2):
+            for x in range(w2):
+                out += bytes(im.px(min(im.w - 1, int(x / k)), min(im.h - 1, int(y / k))))
+        return wxgui.Image(w2, h2, bytes(out))
+    k = 460 / 700
+    f = FakeWeChat(); f.func = True; f.func_disc = True
+    big, small = f.popup_image(), shrink(f.popup_image(), k)
+    rb, rs = wxsend.popup_row(big), wxsend.popup_row(small)
+    check('small scale: top hit found', rs is not None and abs(rs['height'] - rb['height'] * k) <= 2, (rb, rs))
+    check('small scale: row height scaled for the ROW_MIN test', rs and rs['height'] >= wxsend._sc(rs['scale'], wxsend.ROW_MIN), rs)
+    fb, fs = wxsend.function_rows(big), wxsend.function_rows(small)
+    check('small scale: 功能 disc row found', len(fs) == len(fb) == 1 and abs(fs[0]['click'][1] - fb[0]['click'][1] * k) <= 3,
+          (fb, fs))
+    check('the 2x popup reads as scale 1', rb['scale'] == 1 and fb[0]['scale'] == 1)
+    g = bytearray([0, 100, 200, 50])
+    check('OCR doubling', list(wxsend._double(g, 2, 2))[:4] == [0, 50, 100, 100])
+
     # ---- the sender, step by step
     f = FakeWeChat(current='小王')
     r = run(f, '程思哲')

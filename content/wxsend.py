@@ -98,11 +98,18 @@ class Layout:
         if not y:
             raise Abort('layout', '没找到聊天区（不是聊天界面？）')
         self.header_top = y
-        row = self.header_top + 70
-        x = W - 12
-        while x > 100 and _dist(img.px(x, row), chat_bg) <= 6:
-            x -= 1
-        self.list_right = x + 1
+        # from the right edge leftwards along a row until the colour changes for good. At 2x scale the row 70 px
+        # below the header's top is still in the header; at a smaller scale it is in the messages and a bubble or an
+        # avatar can stop the scan early. Anything in the way only stops it further right, so several rows are
+        # scanned and the leftmost stop is the edge of the chat list.
+        stops = []
+        for row in [self.header_top + 70] + list(range(self.header_top + 10, H - 20, 37)):
+            x = W - 12
+            while x > 100 and _dist(img.px(x, row), chat_bg) <= 6:
+                x -= 1
+            if x > 100:
+                stops.append(x)
+        self.list_right = (min(stops) if stops else 100) + 1
         if not (300 <= self.list_right <= W - 400):
             raise Abort('layout', f'没找到会话列表和聊天区的分界（x={self.list_right}）')
         # left sidebar: along a row just below the title strip (above the search box)
@@ -220,14 +227,31 @@ def whiten(img):
     return wxgui.Image(img.w, img.h, bytes(out))
 
 
+# The search popup's pixel sizes below were measured on a popup 700 px wide (WeChat at about 2x scale). The cloud
+# WeChat takes its scale from whichever client (re)started it: after a restart from a 1.25x client the popup is
+# 460 px wide, rows about 70 px tall, and the heading text sits where x 60 used to be panel background. Every size
+# is therefore scaled by the popup's own width.
+POPUP_REF_W = 700
+
+
+def popup_scale(img):
+    return min(1.6, max(0.5, img.w / POPUP_REF_W))
+
+
+def _sc(k, v):
+    return int(round(v * k))
+
+
 def popup_row(img):
     """The highlighted first result in WeChat's search popup: a band of a lighter background on the panel.
     Returns {'box', 'text', 'click'} in popup coordinates, or None."""
-    x = 60
-    if img.w < 300 or img.h < 200:
+    k = popup_scale(img)
+    S = lambda v: _sc(k, v)
+    x = S(60)
+    if img.w < S(300) or img.h < S(200):
         return None
-    bg = img.px(x, 20)
-    y = 20
+    bg = img.px(x, S(20))
+    y = S(20)
     while y < img.h and _dist(img.px(x, y), bg) <= 8:
         y += 1
     y0 = y
@@ -235,30 +259,32 @@ def popup_row(img):
     while y < img.h and _dist(img.px(x, y), band) <= 4:
         y += 1
     y1 = y
-    if not (60 <= y1 - y0 <= 260) or _dist(band, bg) < 10:
+    if not (S(60) <= y1 - y0 <= S(260)) or _dist(band, bg) < 10:
         return None
     xr = img.w - 1
     while xr > x and _dist(img.px(xr, y0 + 4), band) > 4:
         xr -= 1
-    if xr - x < 300:
+    if xr - x < S(300):
         return None
     cy = (y0 + y1) // 2
     # the name: centred on a one-line row, or the upper line when a second line (昵称/微信号/包含) follows.
     # Tight one-line crops read far better than the whole row (the avatar and the ⓘ icon confuse OCR).
-    lines = [(150, cy - 30, xr - 110, cy + 30), (150, max(y0, cy - 54), xr - 110, cy - 2)]
+    lines = [(S(150), cy - S(30), xr - S(110), cy + S(30)), (S(150), max(y0, cy - S(54)), xr - S(110), cy - 2)]
     return {'box': (x, y0, xr, y1), 'lines': lines, 'click': ((x + xr) // 2, cy),
-            'head': (x, max(17, y0 - 56), xr - 90, y0), 'height': y1 - y0}
+            'head': (x, max(S(17), y0 - S(56)), xr - S(90), y0), 'height': y1 - y0, 'scale': k}
 
 
 def section_lines(img):
     """y of the section separators in the search popup (the 1-3 px line under each heading such as 搜索网络结果,
     群聊, 联系人). It starts right of the highlight band's left edge, so x 60 is still the panel background there."""
-    if img.w < 300 or img.h < 200:
+    k = popup_scale(img)
+    S = lambda v: _sc(k, v)
+    if img.w < S(300) or img.h < S(200):
         return []
-    bg = img.px(60, 20)
+    bg = img.px(S(60), S(20))
     out, run = [], None
-    for y in range(20, img.h - 1):
-        if _dist(img.px(60, y), bg) <= 8 and _hline(img, y, 80, img.w - 80, bg):
+    for y in range(S(20), img.h - 1):
+        if _dist(img.px(S(60), y), bg) <= 8 and _hline(img, y, S(80), img.w - S(80), bg):
             run = [run[0], y] if run else [y, y]
         elif run:
             if run[1] - run[0] < 3:
@@ -271,14 +297,16 @@ def section_rows(img):
     """Chat rows (avatar at the left) of every section below a separator, with that section's heading crop.
     Returns [{'head', 'rows': [{'box', 'lines', 'click', 'height'}]}], in popup coordinates."""
     lines = section_lines(img)
-    bg = img.px(60, 20)
-    xr = img.w - 50
+    k = popup_scale(img)
+    S = lambda v: _sc(k, v)
+    bg = img.px(S(60), S(20))
+    xr = img.w - S(50)
     out = []
     for i, ys in enumerate(lines):
         end = lines[i + 1] - 2 if i + 1 < len(lines) else img.h - 4
         runs, run = [], None
         for y in range(ys + 3, end):
-            if any(_dist(img.px(x, y), bg) > 10 for x in (78, 90, 106, 122, 134)):
+            if any(_dist(img.px(S(x), y), bg) > 10 for x in (78, 90, 106, 122, 134)):
                 run = [run[0], y] if run else [y, y]
             elif run:
                 runs.append(run); run = None
@@ -287,49 +315,57 @@ def section_rows(img):
         rows = []
         for y0, y1 in runs:
             cy = (y0 + y1) // 2
-            if not (ROW_MIN * 2 // 3 <= y1 - y0 + 1 <= 130):     # the avatar (about 66 px); heading text is ~20 px
+            if not (S(ROW_MIN * 2 // 3) <= y1 - y0 + 1 <= S(130)):  # the avatar (about 66 px); heading text ~20 px
                 continue
-            if _dist(img.px(60, cy), bg) > 8:                     # a highlighted band (the top hit), not an avatar
+            if _dist(img.px(S(60), cy), bg) > 8:                  # a highlighted band (the top hit), not an avatar
                 continue
-            rows.append({'box': (60, max(ys + 2, y0 - 8), xr, min(end, y1 + 8)),
-                         'lines': [(150, cy - 30, xr - 110, cy + 30), (150, max(y0, cy - 54), xr - 110, cy - 2)],
-                         'click': ((60 + xr) // 2, cy), 'height': y1 - y0 + 1})
-        out.append({'head': (60, max(17, ys - 56), xr - 90, ys), 'rows': rows})
+            rows.append({'box': (S(60), max(ys + 2, y0 - 8), xr, min(end, y1 + 8)),
+                         'lines': [(S(150), cy - S(30), xr - S(110), cy + S(30)),
+                                   (S(150), max(y0, cy - S(54)), xr - S(110), cy - 2)],
+                         'click': ((S(60) + xr) // 2, cy), 'height': y1 - y0 + 1, 'scale': k})
+        out.append({'head': (S(60), max(S(17), ys - S(56)), xr - S(90), ys), 'rows': rows})
     return out
 
 
 def function_rows(img):
     """Rows of the search popup's 功能 section: a solid green disc icon at the left (文件传输助手 has one; web
     suggestions and chat-history rows do not). Returns a list of {'box', 'name', 'head', 'click', 'height'}."""
-    if img.w < 300 or img.h < 200:
+    k = popup_scale(img)
+    S = lambda v: _sc(k, v)
+    if img.w < S(300) or img.h < S(200):
         return []
     rows, run = [], None
     for y in range(img.h):
-        xs = [x for x in range(60, 150) if _green(img.px(x, y))]
+        xs = [x for x in range(S(60), S(150)) if _green(img.px(x, y))]
         # a disc row: green starts near the left edge and spans the icon (its white glyph leaves gaps inside);
         # matched green text starts further right
-        if len(xs) >= 12 and xs[0] < 110 and xs[-1] - xs[0] >= 30:
+        if len(xs) >= S(12) and xs[0] < S(110) and xs[-1] - xs[0] >= S(30):
             run = [run[0], y] if run else [y, y]
         elif run:
             rows.append(run); run = None
     out = []
     for y0, y1 in rows:
-        if not (40 <= y1 - y0 + 1 <= 110):
+        if not (S(40) <= y1 - y0 + 1 <= S(110)):
             continue
         cy = (y0 + y1) // 2
-        xs = [x for x in range(40, 200) if _green(img.px(x, y0 + 4))]
-        xl = min(xs) if xs else 0
-        xr = 40
-        for x in range(xl, min(img.w, xl + 140)):             # right edge of the disc on its middle row
-            if _green(img.px(x, cy)):
-                xr = x
-            elif x > xr + 20:
-                break
-        if not (40 <= xr - xl <= 110):
+        # the disc's left and right edges over all its rows (its white glyph can fill the middle row)
+        xl, xr = img.w, 0
+        for y in range(y0, y1 + 1):
+            xs = [x for x in range(S(40), S(200)) if _green(img.px(x, y))]
+            if xs:
+                xl = min(xl, xs[0])
+                run_end = xs[0]
+                for x in xs[1:]:                              # the disc only: stop at the first wide gap
+                    if x - run_end > S(12):
+                        break
+                    run_end = x
+                xr = max(xr, run_end)
+        if not (S(40) <= xr - xl <= S(110)):
             continue
-        out.append({'box': (40, y0 - 8, img.w - 60, y1 + 8), 'name': (xr + 12, cy - 30, img.w - 110, cy + 30),
-                    'head': (40, max(0, y0 - 80), img.w - 90, y0 - 12), 'click': ((xr + img.w - 60) // 2, cy),
-                    'height': y1 - y0 + 1})
+        out.append({'box': (S(40), y0 - 8, img.w - S(60), y1 + 8),
+                    'name': (xr + S(12), cy - S(30), img.w - S(110), cy + S(30)),
+                    'head': (S(60), max(0, y0 - S(80)), img.w - S(90), y0 - S(12)),   # clear of the panel's edge
+                    'click': ((xr + img.w - S(60)) // 2, cy), 'height': y1 - y0 + 1, 'scale': k})
     return out
 
 
@@ -351,6 +387,27 @@ def first_line(text):
 
 
 # ---------------- OCR ----------------
+OCR_MIN_H = 48         # crops lower than this (one line at under ~2x scale) are doubled before OCR
+
+
+def _double(g, w, h):
+    """Grey levels w x h -> 2w x 2h, linear between neighbours."""
+    out = bytearray(4 * w * h)
+    W = 2 * w
+    for y in range(h):
+        r = g[y * w:(y + 1) * w]
+        r2 = g[min(y + 1, h - 1) * w:min(y + 1, h - 1) * w + w]
+        for x in range(w):
+            a, b = r[x], r[min(x + 1, w - 1)]
+            c, d = r2[x], r2[min(x + 1, w - 1)]
+            o = 2 * y * W + 2 * x
+            out[o] = a
+            out[o + 1] = (a + b) // 2
+            out[o + W] = (a + c) // 2
+            out[o + W + 1] = (a + b + c + d) // 4
+    return out
+
+
 def tesseract(img, psm=None):
     """OCR with tesseract (chi_sim+eng): one line, or a block (psm 6) when the crop is tall. Dark backgrounds are
     inverted first."""
@@ -362,8 +419,13 @@ def tesseract(img, psm=None):
         g[i] = v; total += v
     if img.w * img.h and total / (img.w * img.h) < 128:
         g = bytearray(255 - v for v in g)
+    w, h = img.w, img.h
+    if 0 < h < OCR_MIN_H:
+        # a WeChat started at a small scale (1.25x instead of 2x) draws text tesseract misreads (功能 -> 动能);
+        # the same crop doubled reads like the 2x one
+        g, w, h = _double(g, w, h), 2 * w, 2 * h
     with tempfile.NamedTemporaryFile(suffix='.pgm', delete=False) as f:
-        f.write(b'P5 %d %d 255\n' % (img.w, img.h) + bytes(g))
+        f.write(b'P5 %d %d 255\n' % (w, h) + bytes(g))
         path = f.name
     try:
         r = subprocess.run(['tesseract', path, 'stdout', '-l', TESS_LANG, '--psm', str(psm)],
@@ -564,7 +626,7 @@ class Sender:
             if not sec['rows'] or norm_name(self.ocr(pimg.crop(*sec['head']))) not in CHAT_SECTIONS:
                 continue
             for r in sec['rows']:
-                if r['height'] >= ROW_MIN * 2 // 3 and norm_name(self._row_name(pimg, r, want)) == want:
+                if r['height'] >= _sc(r.get('scale', 1), ROW_MIN * 2 // 3) and norm_name(self._row_name(pimg, r, want)) == want:
                     found.append(r)
         if len(found) > 1:
             self._clear_search()
@@ -624,7 +686,7 @@ class Sender:
             self._clear_search()
             raise Abort('search_failed', '搜索结果里没找到高亮的第一项，已停止')
         head = norm_name(self.ocr(pimg.crop(*row['head'])))
-        if row['height'] < ROW_MIN or head not in CHAT_SECTIONS:
+        if row['height'] < _sc(row.get('scale', 1), ROW_MIN) or head not in CHAT_SECTIONS:
             if want in {norm_name(x) for x in FUNCTION_CHATS}:
                 frow = self._function_row(pimg, want)
             else:
