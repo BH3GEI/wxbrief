@@ -12,6 +12,7 @@ TMP = tempfile.mkdtemp(prefix='wxbrief-send-')
 os.environ['VAR'] = TMP; os.environ['WORK'] = TMP + '/work'; os.environ['WECHAT_DIR'] = TMP + '/none'
 sys.path.insert(0, os.path.join(HERE, '..', 'content')); sys.path.insert(0, HERE)
 import sendq, wxsend, wxgui  # noqa: E402
+wxsend.find_wechat = lambda: 4242     # the sender's tests run as if the cloud WeChat were up
 
 ok = True
 def check(name, cond, extra=''):
@@ -511,6 +512,51 @@ try:
           and [x['job_id'] for x in sendq.recent(shown=True)] == [q])
     c = sendq.conn(); c.execute("update send_queue set state='failed' where id=?", (q,)); c.commit(); c.close()
     check('clear finished for another chat leaves this one', sendq.dismiss_finished('wxid_zz') == 0 and sendq.dismiss_finished('wxid_a') == 1)
+
+    # ---- the cloud WeChat is down: nothing is queued, a job already queued fails fast with its own code
+    os.remove(sendq.PATH)
+    if os.path.exists(sendq.WECHAT):
+        os.remove(sendq.WECHAT)
+    check('wechat state unknown without a sender report', sendq.wechat_state()['running'] is None and not sendq.wechat_down())
+    sendq.write_wechat_state(False, now=1000)
+    check('a stale report is unknown, not down', sendq.wechat_state(now=1100)['running'] is None)
+    sendq.write_wechat_state(False)
+    try:
+        sendq.enqueue('wxid_b', '程思哲', '微信没开', 'approved'); check('queueing refused while WeChat is down', False)
+    except sendq.QueueError as e:
+        check('queueing refused while WeChat is down (503 wechat_not_running)', e.code == 'wechat_not_running' and e.status == 503, e.code)
+    try:
+        sendq.enqueue('wxid_evil', '外人', '名单外', 'approved'); check('not_sendable still wins', False)
+    except sendq.QueueError as e:
+        check('not_sendable still checked first', e.code == 'not_sendable', e.code)
+    t0 = sendq.wechat_state()['since']
+    sendq.write_wechat_state(False)
+    check('since kept while the state does not change', sendq.wechat_state()['since'] == t0)
+    sendq.write_wechat_state(True)
+    jdown = sendq.enqueue('wxid_b', '程思哲', '入队后微信才掉', 'approved')['job_id']
+    wxsend.find_wechat = lambda: None; wxsend._WX['t'] = 0
+    connects2 = []
+    wxsend._one(lambda *a: None, lambda: connects2.append(1), lambda: False)
+    r = sendq.get(jdown)
+    check('queued job fails fast when WeChat is gone, display untouched', r['status'] == 'failed' and r['error'] == 'wechat_not_running'
+          and connects2 == [], r)
+    check('sender reported WeChat down', sendq.wechat_state()['running'] is False and sendq.wechat_down())
+    wxsend.find_wechat = lambda: 4242; wxsend._WX['t'] = 0
+    wxsend._wechat_running()
+    check('sender reported WeChat back', sendq.wechat_state()['running'] is True)
+    # the user is told once after a minute down, and once when it is back
+    import api
+    sent_tg, st = [], {'alerted': False}
+    now = time.time()
+    check('no alert in the first minute', api.wechat_watch_step({'running': False, 'since': now - 30}, st, sent_tg.append, now) is None)
+    api.wechat_watch_step({'running': False, 'since': now - 61}, st, sent_tg.append, now)
+    api.wechat_watch_step({'running': False, 'since': now - 120}, st, sent_tg.append, now)
+    check('one alert while down', len(sent_tg) == 1 and 'wechat_not_running' in sent_tg[0], sent_tg)
+    api.wechat_watch_step({'running': None}, st, sent_tg.append, now)
+    check('unknown state sends nothing', len(sent_tg) == 1)
+    api.wechat_watch_step({'running': True, 'since': now}, st, sent_tg.append, now)
+    api.wechat_watch_step({'running': True, 'since': now}, st, sent_tg.append, now)
+    check('one recovery note', len(sent_tg) == 2 and '恢复' in sent_tg[1], sent_tg)
 
     # ---- the sender loop (fake window), restart recovery
     os.remove(sendq.PATH)

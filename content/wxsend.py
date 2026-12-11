@@ -911,6 +911,25 @@ def loop(log, connect, paused=lambda: False, stop=lambda: False):
             time.sleep(5)
 
 
+_WX = {'t': 0, 'running': None}
+find_wechat = wxgui.wechat_pid      # tests replace it
+WX_CHECK_SECS = 5
+
+
+def _wechat_running(now=None, find=None):
+    """Is the cloud WeChat's process there? Looked up every WX_CHECK_SECS and reported to sendq (the API refuses
+    new jobs while it is down, and the app tells the user once)."""
+    now = now or time.time()
+    if now - _WX['t'] >= WX_CHECK_SECS or _WX['running'] is None:
+        _WX['t'] = now
+        _WX['running'] = bool((find or find_wechat)())
+        try:
+            sendq.write_wechat_state(_WX['running'], now)
+        except OSError:
+            pass
+    return _WX['running']
+
+
 def _one(log, connect, paused):
     """One round: heartbeat, then at most one job."""
     try:
@@ -920,6 +939,7 @@ def _one(log, connect, paused):
         pass
     if paused():                      # gdb holds WeChat while a new passphrase is captured
         time.sleep(2); return
+    running = _wechat_running()
     job = sendq.claim()
     if not job:
         time.sleep(1); return
@@ -928,6 +948,10 @@ def _one(log, connect, paused):
         # refused before connecting to the display at all
         log('sender: job', job['id'], 'refused: not in the sendable list')
         sendq.fail(job['id'], 'not_sendable', '已拒绝：' + sendq.NOT_SENDABLE + '，没有发送')
+        return
+    if not running:
+        log('sender: job', job['id'], 'stopped: WeChat is not running')
+        sendq.fail(job['id'], 'wechat_not_running', '云微信没有在运行，点「发送」前就停了，没有发送；需在懒猫里重新打开云微信')
         return
     g = None
     phase = {}

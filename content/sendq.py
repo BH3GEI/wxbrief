@@ -19,6 +19,7 @@ VAR = runenv.var_dir()
 PATH = VAR + '/sendq.db'
 CFG = VAR + '/wxsend.json'
 ALIVE = VAR + '/sender.alive'
+WECHAT = VAR + '/wechat.state'  # written by the sender every few seconds: {"running": bool, "since": ts, "ts": ts}
 SHOTS = VAR + '/sendshots'
 STAGE = VAR + '/sendfiles'      # uploaded files waiting for the sender (upload.py)
 
@@ -179,6 +180,40 @@ def set_allowed(chats):
 NOT_SENDABLE = '这个微信会话不在「微信可发送白名单」里，brief 不会去搜索、打开或发送它（在设置页由用户加入后才可发送）'
 
 
+WECHAT_DOWN_MSG = ('云微信没有在运行（懒猫上的云微信应用已退出或崩溃），没有排队，也不会发送。'
+                   '需要在懒猫里重新打开「云微信」；恢复前不要重试，恢复后 GET /api/status 的 wechat.running 会变成 true。')
+
+
+def write_wechat_state(running, now=None):
+    """The sender's view of the cloud WeChat (it alone can see WeChat's process). `since` is when it last changed."""
+    now = now or time.time()
+    old = wechat_state(max_age=None)
+    since = old['since'] if old.get('running') is running and old.get('since') else now
+    tmp = WECHAT + '.tmp'
+    with open(tmp, 'w') as f:
+        json.dump({'running': running, 'since': since, 'ts': now}, f)
+    os.replace(tmp, WECHAT)
+
+
+def wechat_state(max_age=30, now=None):
+    """{'running': True/False, 'since', 'ts'}; running is None when unknown (no sender, or its report is stale)."""
+    try:
+        with open(WECHAT) as f:
+            d = json.load(f)
+        if not isinstance(d, dict):
+            raise ValueError
+    except (OSError, ValueError):
+        return {'running': None}
+    if max_age is not None and (now or time.time()) - float(d.get('ts') or 0) > max_age:
+        return {'running': None, 'since': d.get('since'), 'ts': d.get('ts')}
+    return {'running': d.get('running'), 'since': d.get('since'), 'ts': d.get('ts')}
+
+
+def wechat_down():
+    """True only when the sender reported recently that WeChat is not running (unknown is not down)."""
+    return wechat_state()['running'] is False
+
+
 def sender_alive():
     try:
         return time.time() - os.path.getmtime(ALIVE) < 30
@@ -225,6 +260,8 @@ def enqueue(chat, chat_name, text, via, draft_id=None, id_floor=0, now=None):
         raise QueueError('too_long', f'微信代发一条最多 {MAX_TEXT} 字')
     if not may_send(chat):
         raise QueueError('not_sendable', NOT_SENDABLE, 403)
+    if wechat_down():
+        raise QueueError('wechat_not_running', WECHAT_DOWN_MSG, 503)
     c = conn()
     try:
         c.execute('begin immediate')
@@ -255,6 +292,8 @@ def enqueue_file(chat, chat_name, path, name, size, sha, via, id_floor=0, now=No
     now = now or time.time()
     if not may_send(chat):
         raise QueueError('not_sendable', NOT_SENDABLE, 403)
+    if wechat_down():
+        raise QueueError('wechat_not_running', WECHAT_DOWN_MSG, 503)
     if not path or not os.path.isfile(path):
         raise QueueError('no_file', '没有收到文件')
     if not size:

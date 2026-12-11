@@ -323,6 +323,7 @@ media.available：full=原件在，thumb=只有缩略图/封面，null=微信没
     「Agent 直发」开着：直接进入发送队列，立即返回 {"status":"queued", job_id, position}。
     队列只有一个发送工位，一条一条发，条间隔几秒。最多 10 条待发，满了返回 429 busy（带 retry_after）；
     同一会话同样的文字在 10 分钟内重复提交返回 409 duplicate（带原来的 job_id），不会发两遍；和别的会话重名的不能代发（409 ambiguous_name）。
+    懒猫上的云微信没有在运行时返回 503 wechat_not_running，不排队、不发送；恢复前不要重试，GET /api/status 的 wechat.running 为 true 后再发。
 GET /api/send_status/<job_id>   结果：status 是 queued（排队，带 position）/ sending（phase=gui 正在操作微信窗口，verifying 已点发送、正在核对）/
     sent（已在微信库里找到这条，带 msg_id）/ uncertain（点了发送但没在库里找到，不会自动重发，请我去微信看）/ failed（点发送前就停了，没有发出，error 和 note 说明原因）。
 GET /api/send_status   最近 20 条发送记录。
@@ -606,6 +607,41 @@ def wx_find_sent(r):
         return None
     finally:
         c.close()
+
+
+WECHAT_ALERT_SECS = 60     # down this long before the user is told (a WeChat restart takes a few seconds)
+
+
+def wechat_watch_step(state, st, send, now=None):
+    """One check. st: {'alerted': bool}. Down for WECHAT_ALERT_SECS -> one message; back after an alert -> one message.
+    Returns the text sent, or None."""
+    import time as _t
+    now = now or _t.time()
+    running = state.get('running')
+    if running is False and not st.get('alerted') and now - float(state.get('since') or now) >= WECHAT_ALERT_SECS:
+        hhmm = _t.strftime('%H:%M', _t.localtime(float(state.get('since') or now)))
+        text = (f'【brief】懒猫上的云微信从 {hhmm} 起没有在运行（应用已退出或崩溃），微信代发已暂停：'
+                '/api/send 会直接返回 wechat_not_running，不会排队。请在懒猫里重新打开「云微信」。')
+        send(text); st['alerted'] = True
+        return text
+    if running is True and st.get('alerted'):
+        text = '【brief】云微信已恢复运行，微信代发恢复。'
+        send(text); st['alerted'] = False
+        return text
+    return None
+
+
+def wechat_watch_loop():
+    """Lazycat only (the sender reports WeChat's state): message the user's Saved Messages when WeChat is down."""
+    import time as _t
+    st = {'alerted': False}
+    while True:
+        try:
+            if runenv.LAZYCAT and ctx.TGS:
+                wechat_watch_step(sendq.wechat_state(), st, lambda t: ctx.TGS.send_direct('tg:me', t))
+        except Exception as e:
+            ctx.log('wechat watch error', e)
+        _t.sleep(15)
 
 
 def wx_verify_loop():
