@@ -21,6 +21,10 @@ class XError(Exception):
     pass
 
 
+class OffScreen(XError):
+    """The pointer cannot reach a point (that part of the window is outside the screen area): nothing was clicked."""
+
+
 def uri_list(paths):
     """text/uri-list (RFC 2483): one file:// URI per line, CRLF-terminated, the path percent-encoded as UTF-8."""
     return ''.join('file://' + quote(p, safe='/') + '\r\n' for p in paths).encode('ascii')
@@ -367,10 +371,52 @@ class X:
             self._fake(3, kc)
         self.sync()
 
+    def pointer(self):
+        """Where the pointer is, in root coordinates (QueryPointer)."""
+        r = self.req(38, struct.pack('<I', self.root))
+        return struct.unpack('<hh', r[16:20])
+
+    def probe(self, rx, ry):
+        """Move the pointer to a root point (no button pressed) and return where it really went: the server keeps it
+        inside the screen area, so a point outside comes back clamped to the edge."""
+        self._fake(6, 0, rx, ry)
+        self.sync()
+        return self.pointer()
+
+    def monitors(self):
+        """The screens the clients show, [(x, y, w, h)] in root coordinates (RANDR GetMonitors). The pointer can only
+        go where one of them is. [] when RANDR is not there."""
+        rr = getattr(self, '_randr', None)
+        if rr is None:
+            rr = self._randr = self.query_ext(b'RANDR') or 0
+        if not rr:
+            return []
+        r = self.req(rr, struct.pack('<IB3x', self.root, 1), minor=42)
+        n = struct.unpack('<I', r[12:16])[0]
+        out, off = [], 32
+        for _ in range(n):
+            nout = struct.unpack('<H', r[off + 6:off + 8])[0]
+            x, y, w, h = struct.unpack('<hhHH', r[off + 8:off + 16])
+            out.append((x, y, w, h))
+            off += 24 + 4 * nout
+        return out
+
+    def move(self, win, x, y):
+        """Ask for the window's top-left corner at root (x, y) (ConfigureWindow; xpra, the window manager, applies it)."""
+        self._send(12, struct.pack('<IHHii', win, 0x3, 0, x, y), minor=0)
+        self.sync()
+
     def click(self, win, x, y):
         rx, ry = self.to_root(win, x, y)
-        self._fake(6, 0, rx, ry)
-        self.sync(); time.sleep(0.05)
+        # press only where the pointer really is: a point outside the screen area would be clamped to its edge and
+        # the click would land on something else (12-11: a window moved half off the screen, a click meant for the
+        # menu button opened a chat in the list instead)
+        for _ in range(2):
+            if self.probe(rx, ry) == (rx, ry):
+                break
+        else:
+            raise OffScreen(f'鼠标到不了窗口里的点 ({x},{y})（窗口有一部分在屏幕可达区域外），没有点击')
+        time.sleep(0.05)
         self._fake(4, 1); self._fake(5, 1)
         self.sync()
 

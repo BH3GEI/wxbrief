@@ -12,6 +12,7 @@ TMP = tempfile.mkdtemp(prefix='wxbrief-send-')
 os.environ['VAR'] = TMP; os.environ['WORK'] = TMP + '/work'; os.environ['WECHAT_DIR'] = TMP + '/none'
 sys.path.insert(0, os.path.join(HERE, '..', 'content')); sys.path.insert(0, HERE)
 import sendq, wxsend, wxgui  # noqa: E402
+wxsend.find_wechat = lambda: 4242     # the sender's tests run as if the cloud WeChat were up
 
 ok = True
 def check(name, cond, extra=''):
@@ -70,6 +71,18 @@ try:
     png = img.crop(0, 0, 40, 30).png()
     check('png writer', png[:8] == b'\x89PNG\r\n\x1a\n' and b'IEND' in png)
 
+    # ---- the light theme: panel 250, input box a gradient with no separator line (as on the cloud WeChat 12-11)
+    fl = FakeWeChat()
+    dlay = wxsend.Layout(fl.image(1))
+    llay = wxsend.Layout(lighten(fl.image(1)))
+    check('light theme: recognised as light, dark is not', llay.light and not dlay.light)
+    check('light theme: same layout as dark', (llay.list_right, llay.header_top, llay.header_bottom, llay.sidebar_right, llay.chat_open)
+          == (dlay.list_right, dlay.header_top, dlay.header_bottom, dlay.sidebar_right, True), (vars(llay), vars(dlay)))
+    check('light theme: input box top found from the gradient', abs(llay.input_top - dlay.input_top) <= 4, (llay.input_top, dlay.input_top))
+    check('light theme: empty box has no ink', not wxsend.has_ink(lighten(fl.image(1)), llay.input_box, llay.chat_bg))
+    fl.inputs['小王'] = 'x'
+    check('light theme: typed text is ink', wxsend.has_ink(lighten(fl.image(1)), llay.input_box, llay.chat_bg))
+
     # ---- a long paste in a short window: the input box's top edge is above the middle of the window
     def raise_box(im, top):
         out = bytearray(im.rgb)
@@ -102,6 +115,42 @@ try:
     check('small scale: 功能 disc row found', len(fs) == len(fb) == 1 and abs(fs[0]['click'][1] - fb[0]['click'][1] * k) <= 3,
           (fb, fs))
     check('the 2x popup reads as scale 1', rb['scale'] == 1 and fb[0]['scale'] == 1)
+    # ---- the whole send at other scales, in the light theme, and with the window somewhere else on the screen
+    for k in (0.7, 1.3):
+        for light in (False, True):
+            f = FakeWeChat(current='小王'); f.k = k; f.light = light; f.origin = (613, 247)
+            lk = wxsend.Layout(f.image(1))
+            check(f'scale {k} light={light}: layout scale read from the sidebar', abs(lk.scale - 75 * k / wxsend.SIDEBAR_REF) < 0.02
+                  and lk.chat_open and lk.light == light, vars(lk))
+            r = run(f, '程思哲', text='缩放测试')
+            check(f'scale {k} light={light}, window moved: opened, checked and sent', r[0] == 'submitted'
+                  and f.sent == [('程思哲', '缩放测试')], r)
+    f = FakeWeChat(current='小王'); f.origin = (900, 300); f.pop_rect = (100, 100, PW, PH)
+    r = run(f, '程思哲'); check('window moved on the screen: sent', r[0] == 'submitted' and f.sent == [('程思哲', '你好，测试')], r)
+    f.origin = (20, 40)
+    r = run(f, '小王', text='再来'); check('window moved again between two jobs: sent', r[0] == 'submitted' and f.sent[-1] == ('小王', '再来'), r)
+    # a window partly outside the screen area the pointer can reach (12-11: moved left of the monitor at x=816)
+    f = FakeWeChat(current='小王'); f.origin = (300, 200); f.reach = (816, 0, 4656, 2160)
+    r = run(f, '程思哲')
+    check('window partly out of reach: moved back in, then sent', r[0] == 'submitted' and f.moves == [(816, 200)]
+          and f.sent == [('程思哲', '你好，测试')], (r, f.moves))
+    # two screens side by side (as the Mac client 12-11: 816..3840 and 3840..7680): moved into the one it overlaps most
+    f = FakeWeChat(current='小王'); f.origin = (3500, 100); f.reach = (816, 0, 7680, 4320)
+    f.screens = [(816, 0, 3024, 1964), (3840, 0, 3840, 4320)]
+    r = run(f, '程思哲')
+    check('window across two screens: moved fully into one, then sent', r[0] == 'submitted' and f.moves == [(3840, 100)], (r, f.moves))
+    f = FakeWeChat(current='小王'); f.reach = (100, 0, 1000, 2160)       # narrower than the window
+    r = run(f, '程思哲')
+    check('window wider than the reachable area: refused, nothing clicked', r[:2] == ('abort', 'offscreen') and f.sent == []
+          and f.current == '小王' and f.search == '', r)
+    f = FakeWeChat(current='小王'); f.reach = (0, 0, W, H)
+    try:
+        f.click(1, W + 50, 10); check('click outside the reachable area refused', False)
+    except wxgui.OffScreen:
+        check('click outside the reachable area refused (no button pressed)', f.popup_open is False and f.sent == [])
+    f = FakeWeChat(current='小王'); f.k = 0.7; f.popup_flicker = 'always'
+    r = run(f, '程思哲'); check('scale 0.7, result list never still: refused', r[:2] == ('abort', 'search_changed') and f.sent == [], r)
+
     g = bytearray([0, 100, 200, 50])
     check('OCR doubling', list(wxsend._double(g, 2, 2))[:4] == [0, 50, 100, 100])
 
@@ -529,6 +578,48 @@ try:
           and [x['job_id'] for x in sendq.recent(shown=True)] == [q])
     c = sendq.conn(); c.execute("update send_queue set state='failed' where id=?", (q,)); c.commit(); c.close()
     check('clear finished for another chat leaves this one', sendq.dismiss_finished('wxid_zz') == 0 and sendq.dismiss_finished('wxid_a') == 1)
+
+    # ---- the cloud WeChat is down: nothing is queued, a job already queued fails fast with its own code
+    os.remove(sendq.PATH)
+    if os.path.exists(sendq.WECHAT):
+        os.remove(sendq.WECHAT)
+    check('wechat state unknown without a sender report', sendq.wechat_state()['running'] is None and not sendq.wechat_down())
+    sendq.write_wechat_state(False, now=1000)
+    check('a stale report is unknown, not down', sendq.wechat_state(now=1100)['running'] is None)
+    sendq.write_wechat_state(False)
+    try:
+        sendq.enqueue('wxid_b', '程思哲', '微信没开', 'approved'); check('queueing refused while WeChat is down', False)
+    except sendq.QueueError as e:
+        check('queueing refused while WeChat is down (503 wechat_not_running)', e.code == 'wechat_not_running' and e.status == 503, e.code)
+    try:
+        sendq.enqueue('wxid_evil', '外人', '名单外', 'approved'); check('not_sendable still wins', False)
+    except sendq.QueueError as e:
+        check('not_sendable still checked first', e.code == 'not_sendable', e.code)
+    t0 = sendq.wechat_state()['since']
+    sendq.write_wechat_state(False)
+    check('since kept while the state does not change', sendq.wechat_state()['since'] == t0)
+    sendq.write_wechat_state(True)
+    jdown = sendq.enqueue('wxid_b', '程思哲', '入队后微信才掉', 'approved')['job_id']
+    wxsend.find_wechat = lambda: None; wxsend._WX['t'] = 0
+    connects2 = []
+    wxsend._one(lambda *a: None, lambda: connects2.append(1), lambda: False)
+    r = sendq.get(jdown)
+    check('queued job fails fast when WeChat is gone, display untouched', r['status'] == 'failed' and r['error'] == 'wechat_not_running'
+          and connects2 == [], r)
+    check('sender reported WeChat down', sendq.wechat_state()['running'] is False and sendq.wechat_down())
+    wxsend.find_wechat = lambda: 4242; wxsend._WX['t'] = 0
+    wxsend._wechat_running()
+    check('sender reported WeChat back', sendq.wechat_state()['running'] is True)
+    # no message to anyone: a change of state is logged once, repeated checks log nothing
+    import api
+    check('no Telegram alert code left', not hasattr(api, 'wechat_watch_step') and not hasattr(api, 'wechat_watch_loop'))
+    lines = []
+    wxsend._WX.update(t=0, running=None)
+    for i, up in enumerate([True, True, False, False, False, True, True]):
+        wxsend._wechat_running(now=1000 + 10 * i, find=(lambda u=up: 4242 if u else None), log=lambda *a: lines.append(' '.join(map(str, a))))
+    check('state changes logged once each (up, down, up), nothing else', len(lines) == 3 and 'NOT running' in lines[1]
+          and 'NOT' not in lines[2], lines)
+    wxsend.find_wechat = lambda: 4242; wxsend._WX.update(t=0, running=True)
 
     # ---- the sender loop (fake window), restart recovery
     os.remove(sendq.PATH)

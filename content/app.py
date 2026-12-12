@@ -395,6 +395,7 @@ def make_handler(K):
                         res = {'key': K.state, 'capture': K.capture_note, 'image_key': ctx.IK.state, 'capturer': K.capturer_alive(),
                                'telegram': {k: v for k, v in ctx.TGS.status().items() if k in ('configured', 'state', 'me', 'listen')},
                                'bots': ctx.BOTS.summary() if ctx.BOTS else None,
+                               'wechat': sendq.wechat_state(),
                                'platform': sys.platform, 'zstd': 'ok' if wxdb.zstd_ok() else 'missing',
                                **{k: v for k, v in STATE.items() if k != 'acc'}}
                     elif u.path == '/api/bots':
