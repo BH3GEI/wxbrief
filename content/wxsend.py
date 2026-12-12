@@ -190,24 +190,38 @@ def _green(p):
 
 def send_button(img, lay):
     """The enabled (green) 发送 button at the bottom right of the input box: ((x0, y0, x1, y1), (cx, cy)) or None.
-    It is grey while the box is empty. Only the toolbar strip below the text area is searched (the caret is green
-    too, and lives in the text area); the green area must be one solid button-sized rectangle."""
+    It is grey while the box is empty. Only the toolbar strip below the text area is searched; green pixels are
+    grouped into horizontal runs so a green text caret on the last line of a multi-line message cannot merge with
+    the button's bounding box."""
     lay.need_chat()
     ty = lay.input_box[3]
-    xs, ys = [], []
+    cols = {}
     for y in range(ty, lay.H - 2, 2):
         for x in range(max(lay.list_right, lay.W - 480), lay.W - 2, 2):
             if _green(img.px(x, y)):
-                xs.append(x); ys.append(y)
-    if not xs:
+                cols.setdefault(x, []).append(y)
+    if not cols:
         return None
-    x0, x1, y0, y1 = min(xs), max(xs) + 1, min(ys), max(ys) + 1
-    w, h = x1 - x0, y1 - y0
-    if not (40 <= w <= 300 and 24 <= h <= 110 and x1 >= lay.W - 200):
-        return None
-    if len(xs) < 0.7 * ((w + 1) // 2) * ((h + 1) // 2):       # mostly filled (rounded corners, white text)
-        return None
-    return (x0, y0, x1, y1), ((x0 + x1) // 2, (y0 + y1) // 2)
+    # Group occupied x-columns into contiguous horizontal clusters (gap > 6px splits caret from button)
+    sorted_xs = sorted(cols)
+    groups = [[sorted_xs[0]]]
+    for x in sorted_xs[1:]:
+        if x - groups[-1][-1] <= 6:
+            groups[-1].append(x)
+        else:
+            groups.append([x])
+    # Inspect clusters from rightmost to leftmost; return the first valid solid button rectangle
+    for g in reversed(groups):
+        x0, x1 = g[0], g[-1] + 1
+        ys = [y for x in g for y in cols[x]]
+        y0, y1 = min(ys), max(ys) + 1
+        w, h = x1 - x0, y1 - y0
+        if not (40 <= w <= 300 and 24 <= h <= 110 and x1 >= lay.W - 200):
+            continue
+        if len(ys) < 0.7 * ((w + 1) // 2) * ((h + 1) // 2):       # mostly filled (rounded corners, white text)
+            continue
+        return (x0, y0, x1, y1), ((x0 + x1) // 2, (y0 + y1) // 2)
+    return None
 
 
 def whiten(img):
