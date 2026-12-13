@@ -331,6 +331,15 @@ try:
     r = run(f, '蓝色空间号', chat='g@chatroom')
     check('web suggestions on top, group under 群聊: opened that row, sent, no Enter',
           r[0] == 'submitted' and f.sent == [('g@chatroom', '你好，测试')] and 'return' not in f.keys, (r, f.sent))
+    # 12-13 job 607/608 (服务器采购): the suggestion band was 62 px in a 736-wide popup, under the old S(60) floor
+    f = grp(row=(72, 130))
+    r = run(f, '蓝色空间号', chat='g@chatroom')
+    check('a 58 px web-suggestion band on top (wider popup): still read, group under 群聊 opened and sent',
+          r[0] == 'submitted' and f.sent == [('g@chatroom', '你好，测试')] and 'return' not in f.keys, (r, f.sent))
+    f = ftu(row=(72, 130))
+    r = run(f, '文件传输助手')
+    check('文件传输助手 under a 58 px web-suggestion band: opened via 功能, sent', r[0] == 'submitted'
+          and f.sent == [('文件传输助手', '你好，测试')], (r, f.sent))
     f = grp(group_label='蓝色空间号2群')
     r = run(f, '蓝色空间号')
     check('群聊 row with another name: refused, web suggestion not clicked', r[:2] == ('abort', 'search_mismatch')

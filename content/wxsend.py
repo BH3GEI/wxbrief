@@ -312,7 +312,9 @@ def popup_row(img):
     while y < img.h and _dist(img.px(x, y), band) <= 4:
         y += 1
     y1 = y
-    if not (S(60) <= y1 - y0 <= S(260)) or _dist(band, bg) < 10:
+    # the floor is well under a web-suggestion row (about 60 px, 62 px in a 736-wide popup on 12-13 for 服务器采购,
+    # which an S(60) floor of 63 px refused) and far over the 1-3 px section separators
+    if not (S(40) <= y1 - y0 <= S(260)) or _dist(band, bg) < 10:
         return None
     xr = img.w - 1
     while xr > x and _dist(img.px(xr, y0 + 4), band) > 4:
