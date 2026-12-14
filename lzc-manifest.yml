@@ -23,3 +23,9 @@ services:
     command: /bin/sh /lzcapp/pkg/content/proxy.sh
     environment:
       - TZ=America/Los_Angeles
+  # the public entrance over frp (content/edge.py): off until set up; its own HTTPS and login, forwards to worker:3000
+  edge:
+    image: registry.lazycat.cloud/lzc/lzcapp:3.20.3-2
+    command: /bin/sh /lzcapp/pkg/content/start.sh edge
+    environment:
+      - TZ=America/Los_Angeles

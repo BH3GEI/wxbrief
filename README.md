@@ -152,6 +152,25 @@ lzc-cli app install --apk n dist/*.lpk       # 需要盒子上装有“懒猫开
   需要 `pid: host` 与 `SYS_PTRACE`，没有网络入口，不读消息。
 - 云微信重新登录后会自动重新获取口令；设置页里也可以手动“重新获取密钥”。
 
+### 公网入口（frp，可选）
+
+不经懒猫登录也能打开 brief：服务 `edge`（`content/edge.py`）用 frpc 连到自己的 frp 服务器，把一个远端端口转到这里。frp 只转发 TCP，所以 HTTPS 由 edge 自己提供：用 Let's Encrypt 为一个直接解析到 frp 服务器的域名申请证书（DNS 验证，经 Cloudflare 临时加 TXT 记录，到期前 30 天自动续期），frp 服务器和中间网络都看不到内容。
+
+- 页面要先登录：一次性登录链接（打开后再点一次按钮才生效，聊天软件的链接预览不会把它用掉）或密码，之后浏览器保持登录（Cookie 400 天，`Secure`、`HttpOnly`）。
+- 同一来源 15 分钟内失败 5 次要等 15 分钟；全局一小时失败 50 次，密码登录暂停一小时（登录链接仍可用）。来源地址取自 frpc 加在每个连接前的 PROXY 头，没有这个头的连接直接断开。
+- `/api/*` 和 `/healthz` 不需要登录，仍由 worker 校验 Bearer key。只转发 worker 的网页端口，capture 等其他服务从这里访问不到。
+
+在 edge 容器里设置：
+
+```sh
+printf '%s %s' '<frp token>' '<Cloudflare token，需对该域名所在 zone 有 DNS 编辑权限>' | python3 edge.py setup <域名> <frp服务器:端口> <远端端口>
+python3 edge.py password   # 设新密码（打印一次，只存哈希）
+python3 edge.py link       # 生成一次性登录链接（7 天有效）
+python3 edge.py status     # 状态；revoke 让所有登录和链接失效；off / on 关闭或打开入口
+```
+
+关闭：`python3 edge.py off`，10 秒内 frpc 停止、公网端口消失，懒猫入口不受影响。
+
 ## 实现要点
 
 - 数据库：微信 4.x 的 SQLCipher 4 库。桌面端从微信进程内存里扫描 WCDB 缓存的每库原始密钥
