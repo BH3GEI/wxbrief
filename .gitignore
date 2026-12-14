@@ -16,3 +16,7 @@ token
 tests/.synth/
 content/apk/
 content/bin/
+
+# bundled PP-OCR engine (fetch-ocr.sh)
+content/ocr/apk/
+content/ocr/model/

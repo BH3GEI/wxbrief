@@ -18,6 +18,7 @@ A screenshot taken after the click is kept in VAR/sendshots until the worker con
 import inspect, os, re, shutil, subprocess, sys, tempfile, time, unicodedata
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import ppocr
 import sendq
 import wxgui
 from wxgui import XError, OffScreen
@@ -491,6 +492,24 @@ def tesseract(img, psm=None, double=None):
         os.remove(path)
 
 
+_OCR_NOTE = {'t': 0}
+
+
+def ocr_auto(img, psm=None, double=None, log=print):
+    """The OCR wxsend uses: PP-OCRv5 (ppocr.py) when its engine is unpacked, else tesseract. An explicit `double`
+    asks for a tesseract reading (doubled or not), the extra readings Sender._reads compares as well.
+    12-13: on 42 real crops (search rows, headings, titles, light theme, plus the same inverted and at 0.65x) PP-OCR
+    read every name right where tesseract misread 游->蒋, ly->Iy and dropped green (matched) characters."""
+    if double is None and ppocr.ready():
+        try:
+            return '\n'.join(t for t, _ in ppocr.engine(log).read(img.rgb, img.w, img.h))
+        except Exception as e:
+            if time.time() - _OCR_NOTE['t'] > 600:          # one line per 10 minutes, not one per crop
+                _OCR_NOTE['t'] = time.time()
+                log('sender: PP-OCR failed, using tesseract:', repr(e))
+    return tesseract(img, psm, double)
+
+
 # ---------------- windows over the main one at the 发送 click ----------------
 # WeChat opens small windows of its own next to the input box while text is in it: typing or pasting a word such as
 # a common word such as "哈哈" shows a sticker suggestion strip (按"向下"键选择表情, 704x328 on the cloud WeChat, just above the input
@@ -608,7 +627,7 @@ def sweep_wechat(root=None, now=None, job_row=None, log=print):
 
 # ---------------- one job ----------------
 class Sender:
-    def __init__(self, gui, ocr=tesseract, sleep=None, log=print, shots=None, may_send=None, stage=None):
+    def __init__(self, gui, ocr=ocr_auto, sleep=None, log=print, shots=None, may_send=None, stage=None):
         self.g, self.ocr, self.log = gui, ocr, log
         self.stage = stage or stage_file
         self.may_send = may_send or sendq.may_send
@@ -709,7 +728,7 @@ class Sender:
         """文件传输助手 under the 功能 heading: the first green-disc row whose heading reads 功能 and whose name reads
         exactly the target. None otherwise."""
         for r in function_rows(pimg):
-            if norm_name(self.ocr(pimg.crop(*r['head']))) == '功能' and \
+            if self._heading(pimg.crop(*r['head']), {'功能'}) == '功能' and \
                     any(norm_name(x) == want for x in self._reads(pimg.crop(*r['name']))):
                 return r
             return None                 # only the first such row is considered
@@ -719,11 +738,25 @@ class Sender:
         """What a name crop reads: as usual (doubled when lower than OCR_MIN_H), then also the other way. Doubling
         helps a 1.25x WeChat (程怡唐 -> 程思哲), but on 12-13 the 64 px search row 游戏开发交流群（ly dkh） read 蒋戏开发…
         doubled and right as it was, while its 88 px title read (Iy dkh) as it was and right doubled (job 637-640).
-        Every reading is only ever compared for an exact match with the target. A generator: the second reading is
-        only made when the first did not match."""
+        Every reading is only ever compared for an exact match with the target. A generator: a further reading is
+        only made when the ones before did not match. With PP-OCR (ocr_auto) the first reading is PP-OCR's and the
+        others are tesseract's, as usual and the other way."""
         yield first(self.ocr(crop))
         if self._can_plain and crop.h > 0:
-            yield first(self.ocr(crop, double=not crop.h < OCR_MIN_H))
+            low = crop.h < OCR_MIN_H
+            if self.ocr is not tesseract:
+                yield first(self.ocr(crop, double=low))
+            yield first(self.ocr(crop, double=not low))
+
+    def _heading(self, crop, allowed):
+        """A section heading, normalised: the first reading that is one of `allowed`, else the first reading."""
+        got = None
+        for r in self._reads(crop, first=lambda t: t):
+            n = norm_name(r)
+            if n in allowed:
+                return n
+            got = n if got is None else got
+        return got or ''
 
     def _row_name(self, pimg, row, want):
         """What a chat row reads: a reading that equals the target if one does, else the first one."""
@@ -740,7 +773,7 @@ class Sender:
         target. None when there is none; Abort when two rows read the same (OCR drops emoji and punctuation)."""
         found = []
         for sec in section_rows(pimg):
-            if not sec['rows'] or norm_name(self.ocr(pimg.crop(*sec['head']))) not in CHAT_SECTIONS:
+            if not sec['rows'] or self._heading(pimg.crop(*sec['head']), CHAT_SECTIONS) not in CHAT_SECTIONS:
                 continue
             for r in sec['rows']:
                 if r['height'] >= _sc(r.get('scale', 1), ROW_MIN * 2 // 3) and norm_name(self._row_name(pimg, r, want)) == want:
@@ -810,7 +843,7 @@ class Sender:
         if not row:
             self._clear_search()
             raise Abort('search_failed', '搜索结果里没找到高亮的第一项，已停止')
-        head = norm_name(self.ocr(pimg.crop(*row['head'])))
+        head = self._heading(pimg.crop(*row['head']), CHAT_SECTIONS)
         if row['height'] < _sc(row.get('scale', 1), ROW_MIN) or head not in CHAT_SECTIONS:
             if want in {norm_name(x) for x in FUNCTION_CHATS}:
                 frow = self._function_row(pimg, want)
@@ -872,7 +905,7 @@ class Sender:
         if not btn:
             raise Abort('no_send_button', '没找到绿色的「发送」按钮，没有发送（文字留在输入框里）')
         (bx0, by0, bx1, by1), centre = btn
-        label = norm_name(self.ocr(whiten(img.crop(bx0 + 2, by0 + 2, bx1 - 2, by1 - 2))))
+        label = self._heading(whiten(img.crop(bx0 + 2, by0 + 2, bx1 - 2, by1 - 2)), {'发送', '发送s'})
         if label not in ('发送', '发送s'):          # some builds show the shortcut: 发送(S)
             raise Abort('no_send_button', f'按钮上的字是「{label}」而不是「发送」，没有发送（文字留在输入框里）')
         self._check_clear(win, centre, lay)
