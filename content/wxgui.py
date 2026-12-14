@@ -280,7 +280,7 @@ class X:
                 cls = self.prop(w, 'WM_CLASS') or b''
                 if cls.startswith(b'wechat\0') and self.attrs(w)['map'] == 2:
                     g = self.geom(w)
-                    if g[2] > 200 and g[3] > 200:
+                    if g[2] > 200 and g[3] > 100:
                         out.append((w, self.rect(w), cls))
         return out
 
