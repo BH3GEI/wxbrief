@@ -91,13 +91,13 @@ try:
     r = req('GET', '/settings')
     check('no login: page redirects to the login', r['status'] == 303 and r['h']['location'][0].startswith('/_edge/login?next=%2Fsettings') and not SEEN, r)
     check('no PROXY header: dropped before TLS', req('GET', '/', proxy=False) is None or req('GET', '/', proxy=False)['status'] == 0)
-    r = req('GET', '/api/status', {'Authorization': 'Bearer x', 'X-Forwarded-For': '1.2.3.4', 'X-Forwarded-Host': 'evil'})
-    s = SEEN[-1]['headers'] if SEEN else {}
-    check('/api/* goes through without a login (the worker checks the key)', r['status'] == 200 and SEEN and SEEN[-1]['path'] == '/api/status')
-    check('forwarded: real source from the PROXY header, spoofed headers replaced', s.get('X-Forwarded-For') == '203.0.113.7'
-          and s.get('X-Forwarded-Host') == 'brief.test:40940' and s.get('X-Forwarded-Proto') == 'https' and s.get('Authorization') == 'Bearer x', s)
-    check('wrong Host: refused', req('GET', '/api/x', host='other.example')['status'] == 421)
-    check('POST without login: 401, nothing forwarded', req('POST', '/wx/sendable', body=b'add=x')['status'] == 401 and SEEN[-1]['path'] == '/api/status')
+    for path in ('/api/status', '/api/send', '/api/help', '/healthz', '/api'):
+        r = req('GET', path, {'Authorization': 'Bearer x'})
+        check(f'{path}: not served on the public entrance (with a key)', r['status'] == 404 and not SEEN, r['status'])
+    r = req('POST', '/api/send', {'Authorization': 'Bearer x', 'Content-Type': 'application/json'}, b'{"chat":"filehelper","text":"x"}')
+    check('POST /api/send: not served, nothing reaches the worker', r['status'] == 404 and not SEEN)
+    check('wrong Host: refused', req('GET', '/settings', host='other.example')['status'] == 421)
+    check('POST without login: 401, nothing forwarded', req('POST', '/wx/sendable', body=b'add=x')['status'] == 401 and not SEEN)
 
     # password
     n = len(SEEN)
@@ -113,6 +113,12 @@ try:
     r = req('GET', '/settings?x=1', {'Cookie': f'a=1; {edge.COOKIE}={tok}; b=2'})
     check('logged in: page forwarded', r['status'] == 200 and SEEN[-1]['path'] == '/settings?x=1')
     check('logged in: our cookie is not passed on, others are', SEEN[-1]['headers'].get('Cookie') == 'a=1; b=2', SEEN[-1]['headers'])
+    req('GET', '/chat?c=x', {'Cookie': f'{edge.COOKIE}={tok}', 'X-Forwarded-For': '1.2.3.4', 'X-Forwarded-Host': 'evil'})
+    s = SEEN[-1]['headers']
+    check('forwarded: real source from the PROXY header, spoofed headers replaced', s.get('X-Forwarded-For') == '203.0.113.7'
+          and s.get('X-Forwarded-Host') == 'brief.test:40940' and s.get('X-Forwarded-Proto') == 'https', s)
+    r = req('GET', '/api/messages', {'Cookie': f'{edge.COOKIE}={tok}'})
+    check('logged in: /api/* still not served', r['status'] == 404 and SEEN[-1]['path'] == '/chat?c=x')
     big = b'x' * 300000
     r = req('POST', '/upload', {'Cookie': f'{edge.COOKIE}={tok}'}, big)
     check('logged in: a large body goes through whole', r['status'] == 200 and SEEN[-1]['body'] == big)

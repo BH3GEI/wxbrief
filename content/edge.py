@@ -7,7 +7,8 @@ frp only forwards TCP, so this service is the HTTPS server itself:
 - Every page needs a login of its own (the Lazycat gateway is not in this path): a one-time login link or the
   password, then a long-lived cookie. Wrong passwords and bad links are rate-limited per source address (from the
   PROXY header frpc puts in front of every connection; connections without one are dropped) and in total.
-- /api/* and /healthz go through without a login: the worker checks the Bearer key there, as behind the gateway.
+- Only the web pages: /api/* (the agents' Bearer interface) and /healthz are not served here at all, logged in or
+  not; agents keep using the Lazycat address. No page needs them (the pages' own requests use other paths).
 - Only the worker's web port is forwarded; nothing else in the app is reachable from here.
 Off switch: `edge.py off` (frpc stops within 10 s, the public port goes away; the Lazycat entrance is untouched).
 """
@@ -321,8 +322,8 @@ def handle_request(cs, req, ip, cfg):
     if not host_ok(req, domain):
         return respond(cs, '421 Misdirected Request', 'wrong host', 'text/plain')
     p = req.path
-    if p.startswith('/api/') or p == '/healthz':
-        return forward(cs, req, ip)
+    if p.startswith('/api/') or p == '/api' or p == '/healthz':
+        return respond(cs, '404 Not Found', 'not here: the API is only on the Lazycat address', 'text/plain')
     if p == '/_edge/login':
         if req.method != 'POST':
             return respond(cs, '200 OK', login_page(nxt=_safe_next(req.query.get('next', ['/'])[0])))

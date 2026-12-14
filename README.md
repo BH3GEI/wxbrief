@@ -158,7 +158,7 @@ lzc-cli app install --apk n dist/*.lpk       # 需要盒子上装有“懒猫开
 
 - 页面要先登录：一次性登录链接（打开后再点一次按钮才生效，聊天软件的链接预览不会把它用掉）或密码，之后浏览器保持登录（Cookie 400 天，`Secure`、`HttpOnly`）。
 - 同一来源 15 分钟内失败 5 次要等 15 分钟；全局一小时失败 50 次，密码登录暂停一小时（登录链接仍可用）。来源地址取自 frpc 加在每个连接前的 PROXY 头，没有这个头的连接直接断开。
-- `/api/*` 和 `/healthz` 不需要登录，仍由 worker 校验 Bearer key。只转发 worker 的网页端口，capture 等其他服务从这里访问不到。
+- 只提供网页：`/api/*`（agent 用的 Bearer 接口）和 `/healthz` 在这个入口一律不提供，登录与否都返回 404，agent 仍走懒猫地址；网页自己的请求不经过 `/api/`。只转发 worker 的网页端口，capture 等其他服务从这里访问不到。
 
 在 edge 容器里设置：
 
