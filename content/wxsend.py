@@ -181,10 +181,13 @@ class Layout:
         else:
             # light theme: the box is the gradient at the bottom; its top is the first row (going up the right edge
             # from the bottom) that is exactly the panel's colour again. Messages keep a gap above the box.
+            # As in the dark theme, the floor is just under the title bar, not a third of the window: a long paste
+            # (job 678: 462 characters on 13 lines, 1920x1020) grows the box to ~690 px, its top at y=323 < H/3.
+            floor = (self.header_bottom + S(40)) if self.header_bottom else H // 3
             yy = H - S(30)
-            while yy > H // 3 and _dist(img.px(W - 12, yy), chat_bg) > 0:
+            while yy > floor and _dist(img.px(W - 12, yy), chat_bg) > 0:
                 yy -= 1
-            if H // 3 < yy < H - S(60):
+            if floor < yy < H - S(60):
                 sep = yy
         if self.light:
             self.chat_bg = input_bg                 # has_ink looks inside the box: compare with the box's own colour

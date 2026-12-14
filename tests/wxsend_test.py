@@ -97,6 +97,36 @@ try:
     hlay = wxsend.Layout(raise_box(FakeWeChat().image(1), 300))
     check('input box above the middle (short window, long paste): top found', hlay.chat_open and hlay.input_top == 303, hlay.input_top)
 
+    # ---- the same in the light theme (job 678, 12-13: 462 characters on 13 lines grew the box to y=323 of 1020,
+    # above a third of the window; the chat was taken for "not open" and the paste could not be taken out again)
+    def light_box(im, top):
+        out = bytearray(im.rgb)
+        for y in range(top, im.h):
+            for x in range(LIST_R, im.w):
+                i = (y * im.w + x) * 3
+                if tuple(out[i:i + 3]) == (250, 250, 250):
+                    d = min((y - top) // 4, (im.h - 1 - y) // 4, 6)
+                    out[i:i + 3] = bytes((250 - d,) * 3)
+        return wxgui.Image(im.w, im.h, bytes(out))
+    tall = light_box(lighten(FakeWeChat().image(1)), 200)
+    tb = bytearray(tall.rgb)                                  # the first pasted line, at the top of the grown box
+    for y in range(230, 246):
+        for x in range(LIST_R + 60, LIST_R + 400):
+            tb[(y * W + x) * 3:(y * W + x) * 3 + 3] = bytes((25, 25, 26))
+    tall = wxgui.Image(W, H, bytes(tb))
+    tlay = wxsend.Layout(tall)
+    check('light theme, tall box (top above a third of the window): chat open, top found',
+          tlay.light and tlay.chat_open and 200 <= tlay.input_top <= 210 and 200 < H // 3, (tlay.chat_open, tlay.input_top))
+    check('light theme, tall box: the pasted text is ink (it can be taken out)', wxsend.has_ink(tall, tlay.input_box, tlay.chat_bg))
+    nb = bytearray(lighten(FakeWeChat().image(1)).rgb)        # the gradient painted over: panel colour down to the bottom
+    for y in range(INPUT_LINE, H):
+        for x in range(LIST_R, W):
+            i = (y * W + x) * 3
+            if 240 <= nb[i] < 250 and nb[i] == nb[i + 1] == nb[i + 2]:
+                nb[i:i + 3] = bytes((250, 250, 250))
+    nobox = wxgui.Image(W, H, bytes(nb))
+    check('light theme, no box at all: not taken for an open chat', not wxsend.Layout(nobox).chat_open)
+
     # ---- a cloud WeChat restarted at a smaller scale (1.25x instead of 2x: popup 460 px wide, not 700)
     def shrink(im, k):
         w2, h2 = int(im.w * k), int(im.h * k)
