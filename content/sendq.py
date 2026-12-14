@@ -209,6 +209,45 @@ def wechat_state(max_age=30, now=None):
     return {'running': d.get('running'), 'since': d.get('since'), 'ts': d.get('ts')}
 
 
+CLOSE_POPUPS = VAR + '/close_popups.json'   # a request to close WeChat's popup windows, and the sender's answer
+
+
+def close_popups_state():
+    """{'requested': ts, 'done': ts, 'ok': bool, 'before': [...], 'after': [...], 'note': str}; {} when never asked."""
+    try:
+        with open(CLOSE_POPUPS) as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_close(d):
+    tmp = CLOSE_POPUPS + '.tmp'
+    with open(tmp, 'w') as f:
+        json.dump(d, f, ensure_ascii=False)
+    os.replace(tmp, CLOSE_POPUPS)
+
+
+def request_close_popups(now=None):
+    """Ask the sender to close WeChat's popup windows when it is idle (between jobs). Returns the new state."""
+    d = close_popups_state()
+    d['requested'] = now or time.time()
+    _write_close(d)
+    return d
+
+
+def close_popups_pending():
+    d = close_popups_state()
+    return float(d.get('requested') or 0) > float(d.get('done') or 0)
+
+
+def close_popups_done(ok, before, after, note, now=None):
+    d = close_popups_state()
+    d.update({'done': now or time.time(), 'ok': ok, 'before': before, 'after': after, 'note': note})
+    _write_close(d)
+
+
 def wechat_down():
     """True only when the sender reported recently that WeChat is not running (unknown is not down)."""
     return wechat_state()['running'] is False

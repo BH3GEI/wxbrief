@@ -878,6 +878,32 @@ class Sender:
         self._check_clear(win, centre, lay)
         return centre, lay
 
+    def dismiss_popups(self, win, refocus=False):
+        """Close WeChat's popup windows (search results, a sticker strip, a menu) by one click on the empty middle of
+        the main window's title bar: what a person does, the way a leftover search popup is closed in open_chat. No key
+        is pressed and nothing inside a popup is clicked; a dialog that needs an answer stays. refocus: click back into
+        the input box afterwards (after a paste: the text stays, the caret goes back). True when none is left."""
+        before = self.g.popups(win)
+        if not before:
+            return True
+        img, lay = self._look(win)
+        spot = (lay.W // 2, max(4, lay.header_top // 2))
+        self.log('sender: closing popups', ', '.join(_desc(p) for p in before), 'by a click on the title bar')
+        if self.g.covered_at(win, *spot):
+            self.log('sender: the title bar is covered, popups left open')
+            return False
+        self.g.click(win, *spot)
+        self.sleep(0.6)
+        left = self.g.popups(win)
+        if left:
+            self.log('sender: still open after the click:', ', '.join(_desc(p) for p in left))
+            return False
+        if refocus:
+            img, lay = self._look(win)
+            self._click(win, lay.input_click)
+            self.sleep(0.3)
+        return True
+
     def _check_clear(self, win, centre, lay=None):
         """Right before the click: the same main window, nothing stacked on the button, no popup other than a harmless
         one near the input box (see harmless_popup). Each case has its own code and a detailed log line."""
@@ -991,7 +1017,14 @@ class Sender:
         try:
             if is_file:
                 self.sleep(1.0)                 # WeChat reads the file to draw the card / thumbnail
-            centre, lay = self._before_click(win, want, name)
+            try:
+                centre, lay = self._before_click(win, want, name)
+            except Abort as e:
+                # a popup in the way: one click on the empty title bar (as for a leftover search popup), back into
+                # the input box, and every check again. A popup that stays (a dialog) still stops the send.
+                if e.code != 'popup' or not self.dismiss_popups(win, refocus=True):
+                    raise
+                centre, lay = self._before_click(win, want, name)
         except Abort as e:
             # the box was empty before our paste: whatever is in it now is our text. Take it out again so it does not
             # stay as a draft for the next job to clean up.
@@ -1089,6 +1122,8 @@ def _one(log, connect, paused):
     if paused():                      # gdb holds WeChat while a new passphrase is captured
         time.sleep(2); return
     running = _wechat_running(log=log)
+    if sendq.close_popups_pending():
+        close_popups(log, connect, running)
     job = sendq.claim()
     if not job:
         time.sleep(1); return
@@ -1146,6 +1181,38 @@ def _one(log, connect, paused):
             break
         time.sleep(0.5)
     time.sleep(sendq.COOLDOWN)
+
+
+def close_popups(log, connect, running=True):
+    """POST /api/wx/close_popups, run by the sender thread between jobs: close WeChat's popup windows the safe way
+    (Sender.dismiss_popups: one click on the empty title bar, no key, nothing inside a popup clicked)."""
+    if not running:
+        sendq.close_popups_done(False, [], [], '云微信没有在运行，没有操作')
+        return
+    g = None
+    try:
+        g = connect()
+        s = Sender(g, log=log)
+        w = g.main_window()
+        if not w:
+            sendq.close_popups_done(False, [], [], '没找到微信主窗口（未登录或窗口被最小化/关闭），没有操作')
+            return
+        s._reach(w)
+        before = [_desc(p) for p in g.popups(w)]
+        ok = s.dismiss_popups(w)
+        after = [_desc(p) for p in g.popups(w)]
+        note = ('没有开着的弹出窗口' if not before else '已关闭' if ok else
+                '点标题栏后仍有弹出窗口没关（可能是需要回答的对话框），需要本人在云微信里处理')
+        log('sender: close popups:', note, before, '->', after)
+        sendq.close_popups_done(ok, before, after, note)
+    except (Abort, OffScreen) as e:
+        sendq.close_popups_done(False, [], [], f'没有关闭：{getattr(e, "note", e)}')
+    except Exception as e:
+        log('sender: close popups error', repr(e))
+        sendq.close_popups_done(False, [], [], f'出错：{e}')
+    finally:
+        if g:
+            g.close()
 
 
 def main():

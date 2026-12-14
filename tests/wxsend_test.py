@@ -487,6 +487,43 @@ try:
     r = run(f, '程思哲', text='哈哈')
     check('a window in the upper chat area that does not reach the box: still refused (popup)',
           r[:2] == ('abort', 'popup') and f.sent == [] and f.send_clicks == 0, r)
+    # a popup in the way that a click on the title bar closes (a menu, a search list): closed, checked again, sent
+    f = FakeWeChat(current='程思哲')
+    def closable(fw):
+        fw.popup_open = True; fw.sticky_popup = False; fw.pop_rect = (BTN[0] - 200, BTN[1] - 150, 400, 210)
+    f.on_paste = closable
+    logs = []
+    try:
+        r = wxsend.Sender(f, ocr=f.ocr, sleep=lambda s: None, log=lambda *a: logs.append(' '.join(map(str, a))),
+                          shots=TMP + '/shots', may_send=lambda c: True).run({'id': 1, 'chat_name': '程思哲', 'text': '关弹窗'})
+    except wxsend.Abort as e:
+        r = ('abort', e.code, e.note)
+    check('popup over the button that a title-bar click closes: closed, checked again, sent once',
+          r[0] == 'submitted' and f.sent == [('程思哲', '关弹窗')] and f.send_clicks == 1 and not f.popup_open, (r, f.sent))
+    check('closing popups: no key pressed besides the paste, logged', not any(k in ('return', 'escape') for k in f.keys)
+          and any('closing popups' in l for l in logs), (f.keys, logs))
+    # the API's close request, run by the sender between jobs
+    for sticky, want_ok in ((False, True), (True, False)):
+        f = FakeWeChat(current='程思哲'); f.popup_open = True; f.sticky_popup = sticky
+        sendq.request_close_popups()
+        check(f'close request pending (sticky={sticky})', sendq.close_popups_pending())
+        orig = wxsend.Sender
+        wxsend.Sender = lambda g, log=print: orig(g, ocr=f.ocr, sleep=lambda s: None, log=log, shots=TMP + '/shots')
+        try:
+            wxsend.close_popups(lambda *a: None, lambda: f)
+        finally:
+            wxsend.Sender = orig
+        st = sendq.close_popups_state()
+        check(f'close request done (sticky={sticky}): ok={want_ok}, before/after listed, not pending',
+              st.get('ok') is want_ok and len(st['before']) == 1 and len(st['after']) == (0 if want_ok else 1)
+              and not sendq.close_popups_pending() and f.sent == [] and f.popup_open == sticky, st)
+    f = FakeWeChat(current='程思哲'); sendq.request_close_popups()
+    wxsend.close_popups(lambda *a: None, lambda: f)
+    st = sendq.close_popups_state()
+    check('close request with no popup: ok, nothing clicked', st.get('ok') is True and st['before'] == [] and '没有' in st['note'], st)
+    sendq.request_close_popups()
+    wxsend.close_popups(lambda *a: None, lambda: f, running=False)
+    check('close request while WeChat is down: not ok, nothing done', sendq.close_popups_state().get('ok') is False)
     f = FakeWeChat(current='程思哲')
     def strip_on_button(fw):
         fw.popup_open = True; fw.sticky_popup = True; fw.pop_rect = (BTN[0] - 200, BTN[1] - 150, 400, 210)
@@ -763,6 +800,10 @@ try:
     code, r = call('/api/send', 'POST', {'chat': 'wxid_b', 'text': '你好'})
     check('no sender here (desktop): WeChat send refused', code == 400 and r.get('error') == 'wechat_send_unsupported', (code, r))
     open(sendq.ALIVE, 'w').write('x')              # the sender is up
+    code, r = call('/api/wx/close_popups', 'POST', {})
+    check('POST /api/wx/close_popups: 202 requested', code == 202 and r['status'] == 'requested' and sendq.close_popups_pending(), (code, r))
+    code, r = call('/api/wx/close_popups')
+    check('GET /api/wx/close_popups: the state', code == 200 and r.get('requested'), (code, r))
     code, r = call('/api/send', 'POST', {'chat': 'wxid_b', 'text': '你好'})
     check('not allowlisted: draft, pending_approval', code == 200 and r['status'] == 'pending_approval' and r['draft_id'], (code, r))
     draft = r['draft_id']

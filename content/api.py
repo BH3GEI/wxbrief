@@ -327,6 +327,10 @@ media.available：full=原件在，thumb=只有缩略图/封面，null=微信没
 GET /api/send_status/<job_id>   结果：status 是 queued（排队，带 position）/ sending（phase=gui 正在操作微信窗口，verifying 已点发送、正在核对）/
     sent（已在微信库里找到这条，带 msg_id）/ uncertain（点了发送但没在库里找到，不会自动重发，请我去微信看）/ failed（点发送前就停了，没有发出，error 和 note 说明原因）。
 GET /api/send_status   最近 20 条发送记录。
+POST /api/wx/close_popups   关闭云微信开着的弹出窗口（搜索结果、表情联想条、菜单等），发送进程空闲时执行：在主窗口标题栏空白处点一下，
+    不按键、不点弹窗里面；需要回答的对话框关不掉，会如实报告。返回 202 {"status":"requested", requested}；
+    GET /api/wx/close_popups 看结果 {requested, done, ok, before, after, note}（done 晚于 requested 即已执行）。
+    发送时遇到挡住「发送」的弹窗，发送进程也会自动这样点一次再重新核对，关不掉才停止。
     发送方式：在云微信窗口里打开会话，用文字识别核对聊天标题和目标名完全一致、输入框为空，才粘贴，再核对并点击微信右下角的绿色「发送」按钮（从不按回车）；之后在微信数据库里确认（发送者是我、时间在点击之后、文字一致）。
     不要轮询太勤：每 2 秒查一次就够，一条通常 5 到 15 秒出结果。文字最多 2000 字；文件和图片见下。
 发文件/图片（懒猫版）：POST /api/send_file，只能发给可发送白名单里打开了「Agent 直发」的会话（文件没有草稿：

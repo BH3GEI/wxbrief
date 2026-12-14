@@ -391,6 +391,8 @@ def make_handler(K):
                         res = sendq.get(int(ms.group(1))) if ms.group(1) else sendq.recent(q.get('chat', [None])[0], 20)
                         if res is None:
                             return self.send('{"error":"not_found","message":"没有这个发送任务"}', 404, 'application/json; charset=utf-8')
+                    elif u.path == '/api/wx/close_popups':
+                        res = sendq.close_popups_state()
                     elif u.path == '/api/status':
                         res = {'key': K.state, 'capture': K.capture_note, 'image_key': ctx.IK.state, 'capturer': K.capturer_alive(),
                                'telegram': {k: v for k, v in ctx.TGS.status().items() if k in ('configured', 'state', 'me', 'listen')},
@@ -468,6 +470,17 @@ def make_handler(K):
                         return self.send('{"error":"chat and body required"}', 400, 'application/json')
                     return self.send(json.dumps(d, ensure_ascii=False), 201 if 'id' in d else 200,
                                      'application/json; charset=utf-8')
+                if u.path == '/api/wx/close_popups':
+                    if not ctx.APIKEYS.check(self.headers.get('Authorization', '')):
+                        return self.send('{"error":"unauthorized"}', 401, 'application/json')
+                    if not sendq.sender_alive():
+                        return self.send(json.dumps({'error': 'sender_down', 'message': '发送进程没有在运行'}, ensure_ascii=False),
+                                         503, 'application/json; charset=utf-8')
+                    d = sendq.request_close_popups()
+                    return self.send(json.dumps({'status': 'requested', **d,
+                                                 'message': '已请求关闭微信的弹出窗口，发送进程空闲时执行（几秒内）；'
+                                                            'GET /api/wx/close_popups 看结果（done 晚于 requested 即已执行）'},
+                                                ensure_ascii=False), 202, 'application/json; charset=utf-8')
                 if u.path in ('/api/send', '/api/send_file', '/api/edit', '/api/react', '/api/bots', '/api/bots/release', '/api/bots/adopt', '/api/bots/commands', '/api/bots/user_topic', '/api/bots/rename'):
                     key = ctx.APIKEYS.check(self.headers.get('Authorization', ''))
                     if not key:
