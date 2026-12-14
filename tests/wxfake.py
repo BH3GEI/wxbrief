@@ -54,6 +54,8 @@ class FakeWeChat:
         self.group2 = None                  # a second row in that section: (chat, what it reads)
         self.on_paste = None                # hook: called after a paste
         self.keys = []
+        self.misread = {}                   # what a doubled crop reads instead (tesseract on the cloud WeChat)
+        self.misread_plain = {}             # what a crop read as it is reads instead
         self.pop_rect = (100, 100, PW, PH)  # where the popup is (root = main window coordinates here)
         self.pop_class = b'wechat\0wechat\0'
         self.paste_failed_once = False
@@ -233,7 +235,15 @@ class FakeWeChat:
         return wxgui.Image(W, H, bytes(px))
 
     # OCR: find which region was cropped by its marker colour
-    def ocr(self, img):
+    def ocr(self, img, double=None):
+        """double as in wxsend.tesseract. A crop read doubled comes out as self.misread says (12-13: 游 -> 蒋 in a
+        search row), one read as it is as self.misread_plain says (12-13: ly -> Iy in the title)."""
+        r = self._ocr(img)
+        if double or (double is None and 0 < img.h < 72):
+            return self.misread.get(r, r)
+        return self.misread_plain.get(r, r)
+
+    def _ocr(self, img):
         for i in range(0, len(img.rgb), 3):
             p = tuple(img.rgb[i:i + 3])
             if p == M_TITLE:

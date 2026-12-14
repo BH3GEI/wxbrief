@@ -340,6 +340,35 @@ try:
     r = run(f, '文件传输助手')
     check('文件传输助手 under a 58 px web-suggestion band: opened via 功能, sent', r[0] == 'submitted'
           and f.sent == [('文件传输助手', '你好，测试')], (r, f.sent))
+    # 12-13 job 637-640 (游戏开发交流群（ly dkh）): the 64 px row crop, doubled, read 蒋戏开发…; as it is, it read right
+    G = '游戏开发交流群（ly dkh）'
+    def game(**kw):
+        f = grp(titles={'g@chatroom': G + ' (5)'}, group_label=G.replace('（', '(').replace('）', ')'), **kw)
+        f.labels = {G: G}; f.hits = {G: 'web'}
+        f.misread = {G.replace('（', '(').replace('）', ')'): '蒋戏开发交流群 (ly dkh)'}
+        return f
+    f = game()
+    r = run(f, G, chat='g@chatroom')
+    check('group row misread when doubled, read right as it is: opened and sent (job 637-640)',
+          r[0] == 'submitted' and f.sent == [('g@chatroom', '你好，测试')] and 'return' not in f.keys, (r, f.sent))
+    f = game(); f.misread = {k: '蒋戏开发交流群 (ly dkh)' for k in (G.replace('（', '(').replace('）', ')'),)}
+    f.group_label = '蒋戏开发交流群 (ly dkh)'
+    r = run(f, G, chat='g@chatroom')
+    check('a row that reads another name either way is still refused', r[:2] == ('abort', 'search_mismatch')
+          and f.current == '小王' and f.sent == [], r)
+    f = game(group2=('g2@chatroom', '游戏开发交流群 (ly dkh)'))
+    r = run(f, G, chat='g@chatroom')
+    check('two rows that read the target (one only undoubled): refused (search_ambiguous)',
+          r[:2] == ('abort', 'search_ambiguous') and f.sent == [], r)
+    f = game(); f.misread_plain = {G + ' (5)': '游戏开发交流群 (Iy dkh) (5)'}
+    r = run(f, G, chat='g@chatroom')
+    check('title misread as it is (Iy), read right doubled: sent (job 640 dry run)',
+          r[0] == 'submitted' and f.sent == [('g@chatroom', '你好，测试')], r)
+    f = game(); f.misread_plain = {G + ' (5)': '游戏开发交流群 (Iy dkh) (5)'}; f.misread[G + ' (5)'] = '游戏开发交流群 (Iy dkh) (5)'
+    r = run(f, G, chat='g@chatroom')
+    check('title misread both ways: refused (title_mismatch), nothing sent', r[:2] == ('abort', 'title_mismatch') and f.sent == [], r)
+    no_plain = wxsend.Sender(f, ocr=lambda i: f.ocr(i), sleep=lambda s: None, log=lambda *a: None, may_send=lambda c: True)
+    check('an OCR without the double option is called as before', not no_plain._can_plain)
     f = grp(group_label='蓝色空间号2群')
     r = run(f, '蓝色空间号')
     check('群聊 row with another name: refused, web suggestion not clicked', r[:2] == ('abort', 'search_mismatch')

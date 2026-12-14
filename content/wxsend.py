@@ -15,7 +15,7 @@ screenshot and the job stops before the final click when anything is off:
 
 A screenshot taken after the click is kept in VAR/sendshots until the worker confirms the message.
 """
-import os, re, shutil, subprocess, sys, tempfile, time, unicodedata
+import inspect, os, re, shutil, subprocess, sys, tempfile, time, unicodedata
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import sendq
@@ -464,9 +464,9 @@ def _double(g, w, h):
     return out
 
 
-def tesseract(img, psm=None):
+def tesseract(img, psm=None, double=None):
     """OCR with tesseract (chi_sim+eng): one line, or a block (psm 6) when the crop is tall. Dark backgrounds are
-    inverted first."""
+    inverted first. double: None = double crops lower than OCR_MIN_H, True = always, False = never."""
     psm = psm or ('6' if img.h > 100 else '7')
     g = bytearray(img.w * img.h)
     total = 0
@@ -476,7 +476,7 @@ def tesseract(img, psm=None):
     if img.w * img.h and total / (img.w * img.h) < 128:
         g = bytearray(255 - v for v in g)
     w, h = img.w, img.h
-    if 0 < h < OCR_MIN_H:
+    if double or (double is None and 0 < h < OCR_MIN_H):
         # a WeChat started at a small scale (1.25x instead of 2x) draws text tesseract misreads (功能 -> 动能);
         # the same crop doubled reads like the 2x one
         g, w, h = _double(g, w, h), 2 * w, 2 * h
@@ -605,6 +605,10 @@ class Sender:
         self.sleep = sleep or (lambda s: gui.pump(s))
         self.shots = shots or sendq.SHOTS
         self.group = False                      # the job's chat is a group (@chatroom): its title carries '(n)'
+        try:                                    # the OCR can read a crop doubled or not on request (see _reads)
+            self._can_plain = 'double' in inspect.signature(ocr).parameters
+        except (TypeError, ValueError):
+            self._can_plain = False
 
     def _win(self):
         w = self.g.main_window()
@@ -655,17 +659,18 @@ class Sender:
         img = self.g.image(win)
         return img, Layout(img)
 
-    def _read(self, img, box):
-        return self.ocr(img.crop(*box))
-
     def _click(self, win, xy):
         if self.g.covered_at(win, *xy):
             raise Abort('covered', '微信窗口被别的窗口挡住了')
         self.g.click(win, *xy)
 
     def _title_ok(self, img, lay, want):
-        got = self._read(img, lay.title_box)
-        return title_matches(got, want, self.group), got
+        got = None
+        for r in self._reads(img.crop(*lay.title_box), first=lambda t: t):
+            if title_matches(r, want, self.group):
+                return True, r
+            got = r if got is None else got
+        return False, got
 
     def save_shot(self, img, jid):
         try:
@@ -695,15 +700,30 @@ class Sender:
         exactly the target. None otherwise."""
         for r in function_rows(pimg):
             if norm_name(self.ocr(pimg.crop(*r['head']))) == '功能' and \
-                    norm_name(first_line(self.ocr(pimg.crop(*r['name'])))) == want:
+                    any(norm_name(x) == want for x in self._reads(pimg.crop(*r['name']))):
                 return r
             return None                 # only the first such row is considered
         return None
 
+    def _reads(self, crop, first=first_line):
+        """What a name crop reads: as usual (doubled when lower than OCR_MIN_H), then also the other way. Doubling
+        helps a 1.25x WeChat (程怡唐 -> 程思哲), but on 12-13 the 64 px search row 游戏开发交流群（ly dkh） read 蒋戏开发…
+        doubled and right as it was, while its 88 px title read (Iy dkh) as it was and right doubled (job 637-640).
+        Every reading is only ever compared for an exact match with the target. A generator: the second reading is
+        only made when the first did not match."""
+        yield first(self.ocr(crop))
+        if self._can_plain and crop.h > 0:
+            yield first(self.ocr(crop, double=not crop.h < OCR_MIN_H))
+
     def _row_name(self, pimg, row, want):
-        """What a chat row reads: the line that equals the target if one does, else the first one."""
-        reads = [first_line(self.ocr(pimg.crop(*b))) for b in row['lines']]
-        return next((r for r in reads if norm_name(r) == want), reads[0])
+        """What a chat row reads: a reading that equals the target if one does, else the first one."""
+        got = None
+        for b in row['lines']:
+            for r in self._reads(pimg.crop(*b)):
+                if norm_name(r) == want:
+                    return r
+                got = r if got is None else got
+        return got
 
     def _section_row(self, pimg, want, name):
         """The one row under a 联系人 / 群聊 / 最常使用 heading (below the top hit) whose name reads exactly the
