@@ -11,10 +11,12 @@ Chat ids: tg:me (Saved Messages), tg:u<id> user/bot, tg:g<id> group/supergroup, 
 All Telethon calls live in `Live`; everything else talks to a small adapter interface, so tests use
 a fake adapter (tests/tgtest.py).
 """
-import asyncio, concurrent.futures, io, json, mimetypes, os, re, shutil, subprocess, tempfile, threading, time
+import asyncio, concurrent.futures, io, json, mimetypes, os, re, shutil, subprocess, sys, tempfile, threading, time, traceback
 
 TTL = 60               # seconds a chat/dialog list stays fresh before it is read again
 IDLE = 60              # disconnect from Telegram after this many idle seconds
+PROBE = 5              # the asyncio loop must run a no-op within this many seconds...
+WEDGED = 120           # ...or, stuck this long, it is replaced by a new one (with a new client)
 MEDIA_DAYS = 30        # cached media older than this is removed
 MEDIA_MAX = 2 << 30    # and the cache never grows beyond 2 GB
 FETCH_MAX = 500        # most messages read from Telegram in one call
@@ -53,8 +55,8 @@ class Live:
 
     def __init__(self, log):
         self.log = log
-        self.loop = asyncio.new_event_loop()
-        threading.Thread(target=self.loop.run_forever, daemon=True).start()
+        self._new_loop()
+        self.stuck_since = 0
         self.client = None
         self.cfg = None            # (api_id, api_hash, proxy, session)
         self.state = 'logged_out'  # logged_out | qr | password | ready
@@ -74,6 +76,44 @@ class Live:
         threading.Thread(target=self._idle_loop, daemon=True).start()
 
     # -- plumbing
+    def _new_loop(self):
+        self.loop = asyncio.new_event_loop()
+        t = threading.Thread(target=self.loop.run_forever, daemon=True, name='telegram-loop')
+        t.start()
+        self.loop_thread = t
+
+    def _probe(self):
+        """The watchdog: is the asyncio loop still turning? A loop blocked by one bad call made every Telegram call
+        wait out its timeout while holding the lock, and the settings page (which reads the state) hung with it.
+        Stuck: the loop thread's stack is logged once; stuck for WEDGED seconds: a new loop and client replace it
+        (the old thread is left behind, its calls time out)."""
+        try:
+            asyncio.run_coroutine_threadsafe(asyncio.sleep(0), self.loop).result(PROBE)
+            if self.stuck_since:
+                self.log('telegram: event loop running again after', int(time.time() - self.stuck_since), 's')
+            self.stuck_since = 0
+            return True
+        except concurrent.futures.TimeoutError:
+            pass
+        now = time.time()
+        if not self.stuck_since:
+            self.stuck_since = now
+            fr = sys._current_frames().get(self.loop_thread.ident)
+            self.log('telegram: event loop stuck; its stack:\n' + (''.join(traceback.format_stack(fr)) if fr else '(gone)'))
+        elif now - self.stuck_since >= WEDGED:
+            self.log('telegram: event loop stuck for', int(now - self.stuck_since), 's; starting a new one')
+            old = self.loop
+            self._new_loop()
+            self.client = None; self.qr = None; self._handler = False
+            if self.state == 'qr':
+                self.state = 'logged_out'
+            self.stuck_since = 0
+            try:
+                old.call_soon_threadsafe(old.stop)
+            except Exception:
+                pass
+        return False
+
     def _run(self, coro, timeout=30, login=False):
         """login=True marks calls that only succeed for a logged-in account (reads, sends)."""
         self.last = time.time()
@@ -148,6 +188,11 @@ class Live:
         while True:
             time.sleep(15)
             try:
+                if not self._probe():
+                    continue
+            except Exception:
+                pass
+            try:
                 with self.lock:
                     if (self.client is not None and self.state in ('ready', 'logged_out') and not self.busy and
                             time.time() - self.last > IDLE and self.client.is_connected() and time.time() > self.listen_until):
@@ -205,10 +250,15 @@ class Live:
 
     # -- login (QR)
     def status(self):
-        with self.lock:
-            return {'state': self.state, 'qr_url': self.qr_url, 'error': self.err,
-                    'listen': {'until': int(self.listen_until), 'handler': self._handler, 'updates': self.seen_n,
-                               'last_update': int(max(self.hot.values(), default=0)), 'error': self.listen_err}}
+        # no lock: plain reads. The settings page and /api/status must never wait behind a Telegram call.
+        try:
+            last = int(max(list(self.hot.values()), default=0))
+        except RuntimeError:                # the loop thread added a chat during the copy
+            last = 0
+        return {'state': self.state, 'qr_url': self.qr_url, 'error': self.err,
+                'listen': {'until': int(self.listen_until), 'handler': self._handler, 'updates': self.seen_n,
+                           'last_update': last, 'error': self.listen_err},
+                'loop_stuck': int(time.time() - self.stuck_since) if self.stuck_since else 0}
 
     def check(self):
         """Is the saved session still logged in? Updates state."""

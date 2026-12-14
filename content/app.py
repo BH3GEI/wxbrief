@@ -393,6 +393,12 @@ def make_handler(K):
                             return self.send('{"error":"not_found","message":"没有这个发送任务"}', 404, 'application/json; charset=utf-8')
                     elif u.path == '/api/wx/close_popups':
                         res = sendq.close_popups_state()
+                    elif u.path == '/api/debug/threads':
+                        # where every thread of the web process is (file, line, function; no variables): a hang can be
+                        # looked at without a shell in the container
+                        names = {t.ident: t.name for t in threading.enumerate()}
+                        res = {'threads': [{'name': names.get(i, str(i)), 'stack': traceback.format_stack(f)[-12:]}
+                                           for i, f in sys._current_frames().items()]}
                     elif u.path == '/api/status':
                         res = {'key': K.state, 'capture': K.capture_note, 'image_key': ctx.IK.state, 'capturer': K.capturer_alive(),
                                'telegram': {k: v for k, v in ctx.TGS.status().items() if k in ('configured', 'state', 'me', 'listen')},

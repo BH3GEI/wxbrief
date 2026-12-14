@@ -308,6 +308,8 @@ GET /api/wait?after_id=&chat=&source=&timeout=30
     请在后台循环调用（后台任务或监视器），不要在前台阻塞地等。
 GET /api/status
     各部分的状态。
+GET /api/debug/threads
+    网页进程里每个线程当前停在哪里（文件、行号、函数，不含变量），页面卡住时排查用。
 """
 
 HELP_WECHAT = """
