@@ -367,6 +367,11 @@ try:
     f = game(); f.misread_plain = {G + ' (5)': '游戏开发交流群 (Iy dkh) (5)'}; f.misread[G + ' (5)'] = '游戏开发交流群 (Iy dkh) (5)'
     r = run(f, G, chat='g@chatroom')
     check('title misread both ways: refused (title_mismatch), nothing sent', r[:2] == ('abort', 'title_mismatch') and f.sent == [], r)
+    for light in (False, True):
+        f = game(row=(72, 134)); f.web_rows = 5; f.light = f.light_popup = light
+        r = run(f, G, chat='g@chatroom')
+        check(f'six 搜索网络结果 rows above 群聊 (light={light}): the group row further down opened and sent',
+              r[0] == 'submitted' and f.sent == [('g@chatroom', '你好，测试')] and 'return' not in f.keys, (r, f.sent))
     no_plain = wxsend.Sender(f, ocr=lambda i: f.ocr(i), sleep=lambda s: None, log=lambda *a: None, may_send=lambda c: True)
     check('an OCR without the double option is called as before', not no_plain._can_plain)
     f = grp(group_label='蓝色空间号2群')

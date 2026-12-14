@@ -51,6 +51,8 @@ class FakeWeChat:
         self.group = None                   # chat listed in a section below the top hit (separator + heading + avatar row)
         self.group_heading = '群聊'
         self.group_label = None
+        self.light_popup = False            # draw the search popup in the light theme too
+        self.web_rows = 0                   # extra web-suggestion rows under the top hit (12-13: five of them)
         self.group2 = None                  # a second row in that section: (chat, what it reads)
         self.on_paste = None                # hook: called after a paste
         self.keys = []
@@ -181,6 +183,10 @@ class FakeWeChat:
                 rect(72, FROW[0], 140, FROW[1], (7, 193, 96))
                 rect(95, FROW[0] + 20, 115, FROW[1] - 20, (240, 240, 240))       # the icon's white glyph
             rect(200, 492, 204, 496, M_FNAME)
+        for i in range(self.web_rows):                             # more 搜索网络结果 suggestions: Q icon + text
+            y = self.row[1] + 10 + i * 62
+            rect(88, y + 20, 108, y + 40, (120, 120, 120))
+            rect(160, y + 22, 420, y + 38, INK)
         if self.group:
             rect(72, 70, 680, 72, LINE)                            # separator under the top heading
             rect(200, 410, 204, 414, M_GHEAD)
@@ -202,6 +208,8 @@ class FakeWeChat:
         im = self.popup_image() if win == POP else self.main_image()
         if self.light and win != POP:
             im = lighten(im)
+        elif self.light_popup and win == POP:         # the light popup (12-13): panel 250, top hit band 237
+            im = lighten(wxgui.Image(im.w, im.h, im.rgb.replace(bytes((41, 41, 42)), bytes((237, 237, 237)))))
         return resample(im, self.k) if self.k != 1 else im
 
     def main_image(self):
