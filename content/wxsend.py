@@ -501,11 +501,17 @@ POP_MAX_W, POP_MAX_H = 0.45, 0.40      # of the main window
 SEARCH_LOOKS = 8     # looks at the search popup, 0.6 s apart, until the first row holds still
 PASTE_LOOKS = 4                         # looks at the window after a paste before giving up on the 发送 button
 POP_BTN_MARGIN = 12                     # px around the button's centre that must be free
+POP_LEFT_SLACK = 48                     # px a popup near the input box may start left of the chat panel (see harmless_popup)
 
 
-def harmless_popup(main, pop, btn):
+def harmless_popup(main, pop, btn, chat=None):
     """main, pop: (root x, root y, w, h); btn: the 发送 button's centre in root coordinates. True for a small window
-    near the input box that does not reach the button."""
+    near the input box that does not reach the button. chat: (left, top, input top) of the chat panel in root
+    coordinates, i.e. the list's right edge, the header's bottom and the input box's top. Near the input box means in
+    the lower half of the main window, or (a short window) inside the chat panel under the header and reaching down
+    into the input box: on 12-13 (job 647, main 1920x1020) the sticker strip 704x328 sat at y 460-788, its top above the
+    middle, its bottom over the input box top (746), its left edge 8 px left of the list's edge (564; its shadow), so
+    the left edge may be up to POP_LEFT_SLACK px left of the list's edge (the search popup starts some 450 px left)."""
     mx, my, mw, mh = main
     px, py, pw, ph = pop
     bx, by = btn
@@ -513,7 +519,11 @@ def harmless_popup(main, pop, btn):
     if pw > mw * POP_MAX_W or ph > mh * POP_MAX_H:
         return False
     if py < my + mh // 2:
-        return False
+        if not chat:
+            return False
+        left, top, input_top = chat
+        if px < left - POP_LEFT_SLACK or py < top or py + ph <= input_top:
+            return False
     if px - m <= bx < px + pw + m and py - m <= by < py + ph + m:
         return False
     return True
@@ -865,10 +875,10 @@ class Sender:
         label = norm_name(self.ocr(whiten(img.crop(bx0 + 2, by0 + 2, bx1 - 2, by1 - 2))))
         if label not in ('发送', '发送s'):          # some builds show the shortcut: 发送(S)
             raise Abort('no_send_button', f'按钮上的字是「{label}」而不是「发送」，没有发送（文字留在输入框里）')
-        self._check_clear(win, centre)
+        self._check_clear(win, centre, lay)
         return centre, lay
 
-    def _check_clear(self, win, centre):
+    def _check_clear(self, win, centre, lay=None):
         """Right before the click: the same main window, nothing stacked on the button, no popup other than a harmless
         one near the input box (see harmless_popup). Each case has its own code and a detailed log line."""
         now = self.g.main_window()
@@ -883,8 +893,12 @@ class Sender:
         if pops:
             main = self.g.rect(win)
             btn = self.g.to_root(win, *centre)
+            chat = None
+            if lay is not None and lay.chat_open and lay.input_top:
+                left, top = self.g.to_root(win, lay.list_right, lay.header_bottom)
+                chat = (left, top, self.g.to_root(win, lay.list_right, lay.input_top)[1])
             for p in pops:
-                ok = harmless_popup(main, p[1], btn)
+                ok = harmless_popup(main, p[1], btn, chat)
                 self.log('sender: popup at 发送', _desc(p), 'main', main, 'button', btn, 'harmless' if ok else 'blocking')
                 if not ok:
                     raise Abort('popup', f'点「发送」前微信开着弹出窗口（{_desc(p)}，主窗口 {main[2]}x{main[3]}），没有发送')

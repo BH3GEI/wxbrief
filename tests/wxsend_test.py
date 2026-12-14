@@ -456,6 +456,37 @@ try:
     check('harmless rule: upper half (search results) -> blocking', not wxsend.harmless_popup(mx, (90, 90, 400, 300), btn))
     check('harmless rule: real 12-09 geometry (main 2288x1492 @343,343, strip 704x328 @900,1582, button 2540,1771)',
           wxsend.harmless_popup((343, 343, 2288, 1492), (900, 1582, 704, 328), (2540, 1771)))
+    # 12-13 job 647: a short window (1920x1020) puts the strip's top above the middle; it still reaches into the box
+    m647, s647, b647 = (0, 0, 1920, 1020), (556, 460, 704, 328), (1829, 955)
+    chat647 = (564, 160, 746)                    # list right edge, header bottom, input box top (root, read on the device)
+    check('harmless rule: real 12-13 geometry (short window, strip top above the middle, bottom in the input box)',
+          wxsend.harmless_popup(m647, s647, b647, chat647))
+    check('harmless rule: same geometry without the chat panel known -> blocking (as before)',
+          not wxsend.harmless_popup(m647, s647, b647))
+    check('harmless rule: upper half, not reaching the input box (a centred dialog) -> blocking',
+          not wxsend.harmless_popup(m647, (608, 346, 704, 328), b647, chat647))
+    check('harmless rule: upper half, left of the chat panel (search results) -> blocking',
+          not wxsend.harmless_popup(m647, (98, 128, 736, 352), b647, chat647))
+    check('harmless rule: 12-13 job 650 strip 760x328 @(556,460), 8 px left of the list edge: harmless',
+          wxsend.harmless_popup(m647, (556, 460, 760, 328), b647, chat647))
+    check('harmless rule: starting well left of the chat panel -> blocking',
+          not wxsend.harmless_popup(m647, (564 - 60, 460, 704, 328), b647, chat647))
+    check('harmless rule: upper half, over the header -> blocking',
+          not wxsend.harmless_popup(m647, (600, 120, 704, 400), b647, chat647))
+    f = FakeWeChat(current='程思哲')
+    STICKER_HIGH = (LIST_R + 40, 400, 430, 350)   # top above the middle (450), bottom 750 past the box top (744)
+    def sticker_high(fw):
+        fw.popup_open = True; fw.sticky_popup = True; fw.pop_rect = STICKER_HIGH
+    f.on_paste = sticker_high
+    r = run(f, '程思哲', text='哈哈')
+    check('sticker strip reaching up past the middle (short window): sent', r[0] == 'submitted' and f.sent == [('程思哲', '哈哈')], r)
+    f = FakeWeChat(current='程思哲')
+    def dialog_high(fw):
+        fw.popup_open = True; fw.sticky_popup = True; fw.pop_rect = (LIST_R + 40, 400, 430, 300)   # bottom 700, above the box
+    f.on_paste = dialog_high
+    r = run(f, '程思哲', text='哈哈')
+    check('a window in the upper chat area that does not reach the box: still refused (popup)',
+          r[:2] == ('abort', 'popup') and f.sent == [] and f.send_clicks == 0, r)
     f = FakeWeChat(current='程思哲')
     def strip_on_button(fw):
         fw.popup_open = True; fw.sticky_popup = True; fw.pop_rect = (BTN[0] - 200, BTN[1] - 150, 400, 210)
