@@ -215,17 +215,28 @@ def send_button(img, lay):
             groups[-1].append(x)
         else:
             groups.append([x])
-    # Inspect clusters from rightmost to leftmost; return the first valid solid button rectangle
+    # Inspect clusters from rightmost to leftmost; also split vertically (gap > 6px) so a green text caret
+    # directly above the Send button cannot merge vertically with the button's bounding box.
     for g in reversed(groups):
-        x0, x1 = g[0], g[-1] + 1
-        ys = [y for x in g for y in cols[x]]
-        y0, y1 = min(ys), max(ys) + 1
-        w, h = x1 - x0, y1 - y0
-        if not (40 <= w <= 300 and 24 <= h <= 110 and x1 >= lay.W - 200):
-            continue
-        if len(ys) < 0.7 * ((w + 1) // 2) * ((h + 1) // 2):       # mostly filled (rounded corners, white text)
-            continue
-        return (x0, y0, x1, y1), ((x0 + x1) // 2, (y0 + y1) // 2)
+        ys_sorted = sorted({y for x in g for y in cols[x]})
+        ybands = [[ys_sorted[0]]]
+        for y in ys_sorted[1:]:
+            if y - ybands[-1][-1] <= 6:
+                ybands[-1].append(y)
+            else:
+                ybands.append([y])
+        for yb in reversed(ybands):
+            y0, y1 = yb[0], yb[-1] + 1
+            pts = [(x, y) for x in g for y in cols[x] if y0 <= y < y1]
+            if not pts:
+                continue
+            x0, x1 = min(p[0] for p in pts), max(p[0] for p in pts) + 1
+            w, h = x1 - x0, y1 - y0
+            if not (40 <= w <= 300 and 24 <= h <= 110 and x1 >= lay.W - 200):
+                continue
+            if len(pts) < 0.7 * ((w + 1) // 2) * ((h + 1) // 2):       # mostly filled (rounded corners, white text)
+                continue
+            return (x0, y0, x1, y1), ((x0 + x1) // 2, (y0 + y1) // 2)
     return None
 
 
@@ -924,11 +935,17 @@ class Sender:
         note = None
         try:
             img = self.g.image(win)
-            if is_file and has_ink(img, lay.input_box, lay.chat_bg):
+            try:
+                post_lay = Layout(img)
+                if not post_lay.chat_open:
+                    post_lay = lay
+            except Abort:
+                post_lay = lay
+            if is_file and has_ink(img, post_lay.input_box, post_lay.chat_bg):
                 self.sleep(1.5)                 # a big attachment can take a moment to leave the box
                 img = self.g.image(win)
             shot = self.save_shot(img, job['id'])
-            if has_ink(img, lay.input_box, lay.chat_bg):
+            if has_ink(img, post_lay.input_box, post_lay.chat_bg):
                 note = '点「发送」后输入框没有清空，可能没有发出（' + ('文件' if is_file else '文字') + '仍在输入框里）'
         except Exception as e:
             shot = None
