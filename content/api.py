@@ -550,6 +550,10 @@ def _wx_target(chat):
         if not r:
             raise sendq.QueueError('unknown_chat', f'没有这个微信会话：{chat[:60]}', 404)
         name = r['name'] or ''
+        if name == '我':
+            rc = c.execute("select name from contacts where source='wechat' and id=?", (chat,)).fetchone()
+            if rc and rc['name']:
+                name = rc['name']
         want = norm_name(name)
         if not want or name == chat:
             raise sendq.QueueError('no_name', f'这个会话没有可核对的名字（{name[:40]}），不能代发', 409)
