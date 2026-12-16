@@ -45,7 +45,8 @@ def norm_name(s):
 
 
 def name_matches(got, want):
-    """Exact match on normalized names, or tolerate a 1-char OCR stroke misread on long names (>= 6 chars)."""
+    """Exact match on normalized names, or tolerate a 1-char OCR stroke misread on long names (>= 6 chars),
+    plus ellipsized prefix matching for very long group names (>= 14 chars) truncated by WeChat UI."""
     g, w = norm_name(got), norm_name(want)
     if not g or not w:
         return False
@@ -55,13 +56,17 @@ def name_matches(got, want):
         diff = sum(1 for a, b in zip(g, w) if a != b) + abs(len(g) - len(w))
         if diff <= 1 or (len(w) >= 10 and difflib.SequenceMatcher(None, g, w).ratio() >= 0.88):
             return True
+    # Very long group names are ellipsized by WeChat in popups/narrow headers (e.g. "0716-106（0825-82）成都迷想科...")
+    if len(w) >= 14 and 10 <= len(g) < len(w):
+        if w.startswith(g) or difflib.SequenceMatcher(None, g, w[:len(g)]).ratio() >= 0.90:
+            return True
     return False
 
 
 def title_name(ocr_text):
-    """The chat name from the title bar text: take first line only (ignore group notice subtitle) and drop '(member count)'."""
+    """The chat name from the title bar text: take first line only (ignore group notice subtitle) and drop '(member count)' + optional WeCom badge OCR artifact."""
     t = unicodedata.normalize('NFKC', first_line(ocr_text))
-    t = re.sub(r'\s*\(\s*\d+\s*\)\s*$', '', t)
+    t = re.sub(r'\s*\(\s*\d+\s*\)(?:\s*[^\u4e00-\u9fff\s]{1,3})?\s*$', '', t)
     return norm_name(t)
 
 
@@ -336,10 +341,14 @@ def _upscale2x(g, w, h):
 
 
 # ---------------- OCR ----------------
+_QWEN_OCR_DOWN_UNTIL = 0.0
+
+
 def _qwen_ocr(img):
     """Optional local Qwen4 Vision OCR (when QWEN_OCR_URL is set); far more accurate than Tesseract on 1x-DPI CJK."""
+    global _QWEN_OCR_DOWN_UNTIL
     url = os.environ.get('QWEN_OCR_URL', '').strip()
-    if not url:
+    if not url or time.monotonic() < _QWEN_OCR_DOWN_UNTIL:
         return None
     import base64, json, urllib.request
     key = os.environ.get('QWEN_OCR_KEY', '').strip()
@@ -366,15 +375,13 @@ def _qwen_ocr(img):
         method='POST',
     )
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    for attempt in range(2):
-        try:
-            with opener.open(req, timeout=20) as r:
-                d = json.loads(r.read().decode('utf-8'))
-                return (d['choices'][0]['message'].get('content') or '').strip()
-        except Exception:
-            if attempt == 0:
-                time.sleep(1.0)
-    return None
+    try:
+        with opener.open(req, timeout=8) as r:
+            d = json.loads(r.read().decode('utf-8'))
+            return (d['choices'][0]['message'].get('content') or '').strip()
+    except Exception:
+        _QWEN_OCR_DOWN_UNTIL = time.monotonic() + 60.0
+        return None
 
 
 def tesseract(img, psm=None):
@@ -464,7 +471,11 @@ def _find_section_hit(img, want):
         if any(stop in nt for stop in ('chathistory', 'athistory', 'internetsearch', 'temetsearch', '聊天记录', '搜索网络', '功能')):
             in_chat_sec = False
             continue
-        if in_chat_sec and (name_matches(txt, want) or (len(want) >= 3 and want in nt)):
+        if in_chat_sec and (
+            name_matches(txt, want)
+            or (len(want) >= 3 and want in nt)
+            or (len(want) >= 12 and want[:10] in nt)
+        ):
             half = int(28 * s)
             return {'box': (int(24 * s), max(0, yc - half), img.w - int(24 * s), min(img.h, yc + half)),
                     'click': (img.w // 2, yc), 'height': half * 2}
@@ -697,48 +708,54 @@ class Sender:
             row = popup_row(pimg)
             if row:
                 break
+        section_verified = False
+        if not row and pimg and self.ocr is tesseract:
+            row = _find_section_hit(pimg, want)
+            if row:
+                section_verified = True
         if not row:
             self._clear_search()
             raise Abort('search_failed', '搜索结果里没找到高亮的第一项，已停止')
-        head = norm_name(self.ocr(pimg.crop(*row['head'])))
-        row_min = int(ROW_MIN * (0.5 if pimg.w < 460 else 1.0))
-        if row['height'] < row_min or head not in CHAT_SECTIONS:
-            frow = self._function_row(pimg, want) if want in {norm_name(x) for x in FUNCTION_CHATS} else None
-            if not frow and self.ocr is tesseract:
-                frow = _find_section_hit(pimg, want)
-                if not frow and len(name) >= 4:
-                    # Some WeChat builds bury un-saved group chats under Internet results for full queries;
-                    # re-focus search box and retry with a 2-char prefix while still verifying the FULL target name.
-                    self.g.click(win, *lay.search_click); self.sleep(0.25)
-                    self.g.set_clipboard(name[:2])
-                    self.g.key('ctrl', 'a'); self.sleep(0.2); self.g.key('ctrl', 'v'); self.sleep(1.3)
-                    pop2 = self.g.popup(win)
-                    if pop2:
-                        try:
-                            pimg2 = self.g.image(pop2)
-                            r2 = popup_row(pimg2)
-                            if r2:
-                                h2 = norm_name(self.ocr(pimg2.crop(*r2['head'])))
-                                if h2 in CHAT_SECTIONS:
-                                    reads2 = [first_line(self.ocr(pimg2.crop(*b))) for b in r2['lines']]
-                                    if any(name_matches(x, want) for x in reads2):
-                                        pop, pimg, frow = pop2, pimg2, r2
-                            if not frow:
-                                hit2 = _find_section_hit(pimg2, want)
-                                if hit2:
-                                    pop, pimg, frow = pop2, pimg2, hit2
-                        except XError:
-                            pass
-            if not frow:
-                self._clear_search()
-                raise Abort('search_mismatch', f'搜索结果第一项不是联系人或群聊（分组「{head}」），没有打开')
-            row = frow
-        else:
-            reads = [first_line(self.ocr(pimg.crop(*b))) for b in row['lines']]
-            got = next((r for r in reads if name_matches(r, want)), reads[0])
-            if not name_matches(got, want):
-                self._clear_search()
-                raise Abort('search_mismatch', f'搜索结果第一项是「{got}」，不是「{name}」，没有打开')
+        if not section_verified:
+            head = norm_name(self.ocr(pimg.crop(*row['head'])))
+            row_min = int(ROW_MIN * (0.5 if pimg.w < 460 else 1.0))
+            if row['height'] < row_min or head not in CHAT_SECTIONS:
+                frow = self._function_row(pimg, want) if want in {norm_name(x) for x in FUNCTION_CHATS} else None
+                if not frow and self.ocr is tesseract:
+                    frow = _find_section_hit(pimg, want)
+                    if not frow and len(name) >= 4:
+                        # Some WeChat builds bury un-saved group chats under Internet results for full queries;
+                        # re-focus search box and retry with a 2-char prefix while still verifying the FULL target name.
+                        self.g.click(win, *lay.search_click); self.sleep(0.25)
+                        self.g.set_clipboard(name[:2])
+                        self.g.key('ctrl', 'a'); self.sleep(0.2); self.g.key('ctrl', 'v'); self.sleep(1.3)
+                        pop2 = self.g.popup(win)
+                        if pop2:
+                            try:
+                                pimg2 = self.g.image(pop2)
+                                r2 = popup_row(pimg2)
+                                if r2:
+                                    h2 = norm_name(self.ocr(pimg2.crop(*r2['head'])))
+                                    if h2 in CHAT_SECTIONS:
+                                        reads2 = [first_line(self.ocr(pimg2.crop(*b))) for b in r2['lines']]
+                                        if any(name_matches(x, want) for x in reads2):
+                                            pop, pimg, frow = pop2, pimg2, r2
+                                if not frow:
+                                    hit2 = _find_section_hit(pimg2, want)
+                                    if hit2:
+                                        pop, pimg, frow = pop2, pimg2, hit2
+                            except XError:
+                                pass
+                if not frow:
+                    self._clear_search()
+                    raise Abort('search_mismatch', f'搜索结果第一项不是联系人或群聊（分组「{head}」），没有打开')
+                row = frow
+            else:
+                reads = [first_line(self.ocr(pimg.crop(*b))) for b in row['lines']]
+                got = next((r for r in reads if name_matches(r, want)), reads[0])
+                if not name_matches(got, want):
+                    self._clear_search()
+                    raise Abort('search_mismatch', f'搜索结果第一项是「{got}」，不是「{name}」，没有打开')
         # click exactly the row that was read: same popup, same pixels, nothing on top of it
         try:
             same = self.g.popup(win) == pop and self.g.image(pop).crop(*row['box']).rgb == pimg.crop(*row['box']).rgb
