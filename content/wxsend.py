@@ -471,9 +471,13 @@ def _ocr_tsv_lines(img):
 def _find_section_hit(img, want):
     """Scan a search popup for a Contacts/Group Chats section below Internet search results and return a click row."""
     s = 0.5 if img.w < 460 else 1.0
-    # Crop past the avatar column (x >= sc(105)) for chat names, while keeping section headers at x >= sc(12)
+    # Use full-popup TSV to locate section headers, then re-read candidate rows cropped past the avatar column
+    # (x >= 105*s) with single-line tesseract so colorful avatars never corrupt the first CJK glyph (e.g. 橙 -> MD 福).
     lines = _ocr_tsv_lines(img)
     in_chat_sec = False
+    x_txt = min(img.w - 1, int(105 * s))
+    half = int(28 * s)
+    ocr_half = int(40 * s)
     for yc, txt in lines:
         nt = norm_name(txt)
         if any(sec in nt for sec in ('groupchats', 'roupchats', 'contacts', 'mostused', '联系人', '群聊', '最常使用')):
@@ -482,14 +486,24 @@ def _find_section_hit(img, want):
         if any(stop in nt for stop in ('chathistory', 'athistory', 'internetsearch', 'temetsearch', '聊天记录', '搜索网络', '功能')):
             in_chat_sec = False
             continue
-        if in_chat_sec and (
-            name_matches(txt, want)
-            or (len(want) >= 3 and want in nt)
-            or (len(want) >= 12 and want[:10] in nt)
-        ):
-            half = int(28 * s)
-            return {'box': (int(24 * s), max(0, yc - half), img.w - int(24 * s), min(img.h, yc + half)),
-                    'click': (img.w // 2, yc), 'height': half * 2}
+        if not in_chat_sec:
+            continue
+        y1, y2 = max(0, yc - half), min(img.h, yc + half)
+        oy1, oy2 = max(0, yc - ocr_half), min(img.h, yc + ocr_half)
+        cands = [txt]
+        if x_txt < img.w - 10 and oy2 > oy1 + 4:
+            row_txt = first_line(tesseract(img.crop(x_txt, oy1, img.w, oy2), psm='7'))
+            if row_txt:
+                cands.insert(0, row_txt)
+        for ct in cands:
+            cnt = norm_name(ct)
+            if (
+                name_matches(ct, want)
+                or (len(want) >= 3 and want in cnt)
+                or (len(want) >= 12 and want[:10] in cnt)
+            ):
+                return {'box': (int(24 * s), y1, img.w - int(24 * s), y2),
+                        'click': (img.w // 2, yc), 'height': y2 - y1}
     return None
 
 
@@ -734,11 +748,11 @@ class Sender:
                 frow = self._function_row(pimg, want) if want in {norm_name(x) for x in FUNCTION_CHATS} else None
                 if not frow and self.ocr is tesseract:
                     frow = _find_section_hit(pimg, want)
-                    if not frow and len(name) >= 4:
+                    if not frow and len(want) >= 4:
                         # Some WeChat builds bury un-saved group chats under Internet results for full queries;
-                        # re-focus search box and retry with a 2-char prefix while still verifying the FULL target name.
+                        # re-focus search box and retry with a 2-char non-space prefix while still verifying the FULL target name.
                         self.g.click(win, *lay.search_click); self.sleep(0.25)
-                        self.g.set_clipboard(name[:2])
+                        self.g.set_clipboard(re.sub(r'\s+', '', name)[:2])
                         self.g.key('ctrl', 'a'); self.sleep(0.2); self.g.key('ctrl', 'v'); self.sleep(1.3)
                         pop2 = self.g.popup(win)
                         if pop2:
