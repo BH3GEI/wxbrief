@@ -1,5 +1,5 @@
 """Reading the WeChat databases: messages, contacts, voice."""
-import glob, hashlib, os, re, sqlite3, threading, time, traceback
+import glob, hashlib, html, os, re, sqlite3, threading, time, traceback
 import xml.etree.ElementTree as ET
 
 import ctx, wxdb, media
@@ -37,6 +37,66 @@ def render(lt, raw, is_group, packed=None):
 def _text(raw):
     b = wxdb.unzstd(raw) if raw is not None else b''
     return b.decode('utf-8', 'replace') if isinstance(b, (bytes, bytearray)) else str(b)
+
+_RECORD_DT = {
+    '2': '[图片]',
+    '3': '[语音]',
+    '4': '[视频]',
+    '5': '[链接]',
+    '6': '[位置]',
+    '8': '[文件]',
+    '17': '[聊天记录]',
+}
+
+def _parse_recorditem(x, title):
+    """Unpack forwarded chat-history <recorditem> XML into compact readable lines."""
+    head = f'[聊天记录] {title}' if title else '[聊天记录]'
+    rec = (x.findtext('.//appmsg/recorditem') or '').strip()
+    if not rec:
+        des = (x.findtext('.//appmsg/des') or '').strip()
+        return f'{head}\n{des[:800]}' if des else head
+    try:
+        rx = ET.fromstring(html.unescape(rec))
+    except ET.ParseError:
+        des = (x.findtext('.//appmsg/des') or '').strip()
+        return f'{head}\n{des[:800]}' if des else head
+    items = rx.findall('.//datalist/dataitem') or rx.findall('.//dataitem')
+    if not items:
+        return head
+    lines = [head]
+    used = len(head)
+    shown = 0
+    for item in items:
+        if shown >= 12 or used >= 1500:
+            break
+        sn = (item.findtext('sourcename') or '').strip()
+        st = (item.findtext('sourcetime') or '').strip()
+        dt = (item.attrib.get('datatype') or '1').strip()
+        desc = (item.findtext('datadesc') or '').strip()
+        t2 = (item.findtext('datatitle') or '').strip()
+        link = (item.findtext('link') or '').strip()
+        tag = _RECORD_DT.get(dt, '')
+        if dt == '1':
+            body = desc or t2
+        elif dt == '8':
+            body = f'{tag} {t2 or desc}'.strip()
+        elif dt == '5':
+            body = f'{tag} {t2} {link[:120]}'.strip()
+        else:
+            body = f'{tag} {desc or t2}'.strip() if (desc or t2) else (tag or f'[类型{dt}]')
+        body = re.sub(r'\s+', ' ', body)[:240]
+        if not body:
+            continue
+        prefix = f'[{st}] {sn}' if (st and sn) else (sn or (f'[{st}]' if st else ''))
+        line = f'  {prefix}: {body}' if prefix else f'  {body}'
+        if used + len(line) + 1 > 1550 and shown > 0:
+            break
+        lines.append(line)
+        used += len(line) + 1
+        shown += 1
+    if len(items) > shown:
+        lines.append(f'  …(共{len(items)}条)')
+    return '\n'.join(lines)
 
 def _render(lt, raw, is_group):
     t = lt & 0xFFFFFFFF; sub = lt >> 32
@@ -76,7 +136,7 @@ def _render(lt, raw, is_group):
             if typ == '5':
                 url = (x.findtext('.//appmsg/url') or '').strip()
                 return who, f'[链接] {title} {url[:200]}'
-            if typ == '19': return who, f'[聊天记录] {title}'
+            if typ == '19': return who, _parse_recorditem(x, title)
             if typ == '2000': return who, f'[转账] {title}'
             if typ == '2001': return who, '[红包]'
             if typ in ('33', '36'): return who, f'[小程序] {title}'
