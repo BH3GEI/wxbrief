@@ -205,7 +205,7 @@ def _first(pattern):
 
 def _img_files(acc, chat, h, thumb):
     base = f'{acc}/msg/attach/{hashlib.md5(chat.encode()).hexdigest()}/*/Img/{h}'
-    order = ('_t', '', '_h') if thumb else ('', '_h', '_t')
+    order = ('_t', '', '_h') if thumb else ('_h', '', '_t')
     return [(s, p) for s in order for p in [_first(base + s + '.dat')] if p]
 
 def _safe_name(title):
