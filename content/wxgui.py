@@ -267,9 +267,10 @@ class X:
         import wxdbus
         return wxdbus.activate_tray()
 
-    def popups(self, main):
-        """Viewable wechat windows other than the main one, larger than 200x200 (search results, sticker suggestions,
-        dialogs): [(window, (root x, root y, w, h), WM_CLASS)], top of the stack last."""
+    def popups(self, main, min_w=200, min_h=100):
+        """Viewable wechat windows other than the main one, larger than min_w x min_h (search results, sticker
+        suggestions, dialogs, or smaller context menus when min_w/min_h are lowered):
+        [(window, (root x, root y, w, h), WM_CLASS)], top of the stack last."""
         out = []
         for frame in self.tree(self.root)[1]:
             if self.attrs(frame)['map'] != 2:
@@ -280,7 +281,7 @@ class X:
                 cls = self.prop(w, 'WM_CLASS') or b''
                 if cls.startswith(b'wechat\0') and self.attrs(w)['map'] == 2:
                     g = self.geom(w)
-                    if g[2] > 200 and g[3] > 100:
+                    if g[2] > min_w and g[3] > min_h:
                         out.append((w, self.rect(w), cls))
         return out
 
@@ -377,11 +378,11 @@ class X:
             self._fake(3, kc)
         self.sync()
 
-    def click(self, win, x, y):
+    def click(self, win, x, y, button=1):
         rx, ry = self.to_root(win, x, y)
         self._fake(6, 0, rx, ry)
         self.sync(); time.sleep(0.05)
-        self._fake(4, 1); self._fake(5, 1)
+        self._fake(4, button); self._fake(5, button)
         self.sync()
 
     # ---- clipboard ----

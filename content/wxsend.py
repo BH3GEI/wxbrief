@@ -426,6 +426,41 @@ def tesseract(img, psm=None):
         os.remove(path)
 
 
+MARK_UNREAD_CHATS = {c.strip() for c in os.environ.get('WXSEND_MARK_UNREAD_CHATS', '').split(',') if c.strip()}
+MARK_UNREAD_LABELS = {'markasunread', '标为未读', '标记为未读'}
+
+
+def _find_selected_chat_row(img, lay):
+    """Find the active WeChat green-highlighted chat row (y0, y1) in the left chat list, or None."""
+    x_l = lay.sidebar_right + 4
+    x_r = lay.list_right - 4
+    if x_l >= x_r or lay.header_bottom >= lay.H - 40:
+        return None
+    start = None
+    for y in range(lay.header_bottom, lay.H):
+        rl, gl, bl = img.px(x_l, y)
+        rr, gr, br = img.px(x_r, y)
+        is_sel = (gl > rl + 40 and gl > bl + 20) and (gr > rr + 40 and gr > br + 20)
+        if is_sel:
+            if start is None:
+                start = y
+        elif start is not None:
+            if 45 <= y - start <= 95:
+                return (start, y - 1)
+            start = None
+    if start is not None and 45 <= lay.H - start <= 95:
+        return (start, lay.H - 1)
+    return None
+
+
+def _find_menu_item_y(lines, labels=MARK_UNREAD_LABELS):
+    """Return the exact y-center of the menu item whose normalized OCR matches `labels`, or None."""
+    for yc, txt in lines:
+        if norm_name(txt) in labels:
+            return yc
+    return None
+
+
 def _ocr_tsv_lines(img):
     """Run tesseract TSV on a popup image and return [(y_center, text), ...] in popup coordinates."""
     n = img.w * img.h
@@ -965,7 +1000,49 @@ class Sender:
             shot = None
             note = f'点「发送」后截图失败：{e}'
         self.g.clear_clipboard()
+        if note is None and job.get('chat') in MARK_UNREAD_CHATS:
+            self.mark_chat_unread(win, want)
         return ('submitted', ts, note, shot)
+
+    def mark_chat_unread(self, win, want):
+        """Best-effort: right-click the active selected row of `want` in the chat list and click Mark as Unread / 标为未读
+        so self-chat messages show an unread badge on the user's phone. Never raises or alters the send verdict."""
+        try:
+            img, lay = self._look(win)
+            row = _find_selected_chat_row(img, lay)
+            if not row:
+                self.log('sender: mark_unread skipped (selected row not found)')
+                return False
+            y0, y1 = row
+            name_box = (lay.sidebar_right + 56, y0 + 6, max(lay.sidebar_right + 80, lay.list_right - 40), min(y1, y0 + 36))
+            got = first_line(self.ocr(whiten(img.crop(*name_box))))
+            if not name_matches(got, want):
+                self.log(f'sender: mark_unread skipped (row "{got}" != "{want}")')
+                return False
+            cx = (lay.sidebar_right + lay.list_right) // 2
+            cy = (y0 + y1) // 2
+            self.g.click(win, cx, cy, button=3)
+            self.sleep(0.45)
+            menus = self.g.popups(win, min_w=80, min_h=60)
+            if not menus:
+                self.log('sender: mark_unread skipped (context menu did not open)')
+                return False
+            pwin, _, _ = menus[-1]
+            pimg = self.g.image(pwin)
+            yc = _find_menu_item_y(_ocr_tsv_lines(pimg))
+            if yc is None:
+                # Likely already unread (showing "Mark as Read") — dismiss cleanly without clicking anything destructive
+                self.g.click(win, lay.W // 2, max(4, lay.header_top // 2))
+                self.sleep(0.2)
+                self.log('sender: mark_unread skipped (menu item not present / already unread)')
+                return False
+            self.g.click(pwin, pimg.w // 2, yc)
+            self.sleep(0.25)
+            self.log('sender: marked chat unread:', want)
+            return True
+        except Exception as e:
+            self.log('sender: mark_unread error (non-fatal):', repr(e))
+            return False
 
 
 # ---------------- the loop in the capture service ----------------

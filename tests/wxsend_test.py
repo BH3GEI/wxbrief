@@ -730,6 +730,14 @@ try:
     check('compose refused when the sender is not running', code == 403)
     api.runenv.LAZYCAT = real_lazy
     srv.shutdown()
+
+    # ---- mark_unread menu item matching (strict exact label, never destructive items)
+    en_menu = [(23, 'Unpin'), (56, 'Mark as Unread'), (91, 'Mute Notifications'), (169, 'Hide'), (214, 'Delete')]
+    check('mark_unread: matches English Mark as Unread', wxsend._find_menu_item_y(en_menu) == 56)
+    zh_menu = [(23, '取消置顶'), (56, '标为未读'), (91, '消息免打扰'), (169, '不显示'), (214, '删除')]
+    check('mark_unread: matches Chinese 标为未读', wxsend._find_menu_item_y(zh_menu) == 56)
+    already_menu = [(23, 'Unpin'), (56, 'Mark as Read'), (91, 'Mute Notifications'), (214, 'Delete')]
+    check('mark_unread: skips when already unread (Mark as Read)', wxsend._find_menu_item_y(already_menu) is None)
 finally:
     shutil.rmtree(TMP, ignore_errors=True)
 
