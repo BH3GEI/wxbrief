@@ -14,6 +14,7 @@ function build(){
  box.addEventListener('click',function(e){
   var t=e.target;
   if(t.tagName==='IMG'){box.classList.toggle('lb-full');return}
+  if(t.closest('.lb-bar')&&!t.closest('.lb-x'))return;
   if(t.closest('video')||t.closest('.lb-dl'))return;
   close()});
 }
@@ -22,7 +23,9 @@ function show(href,kind){
  var st=box.querySelector('.lb-stage');st.innerHTML='';box.classList.remove('lb-full');
  var el;
  if(kind==='video'){el=document.createElement('video');el.controls=true;el.autoplay=true;el.setAttribute('playsinline','');el.src=href}
- else{el=document.createElement('img');el.alt='';el.src=href}
+ else{el=document.createElement('img');el.alt='';
+  var wait=document.createElement('div');wait.className='lb-wait';wait.textContent='正在加载原图…';st.appendChild(wait);
+  el.onload=function(){wait.remove()};el.onerror=function(){wait.textContent='原图加载失败，可点「下载原图」再试'};el.src=href}
  st.appendChild(el);
  var dl=box.querySelector('.lb-dl');dl.href=href;dl.textContent=kind==='video'?'下载视频':'下载原图';
  box.querySelector('.lb-tip').textContent=kind==='video'?'点空白处或「关闭」返回':'点空白处或「关闭」返回；点图片看原尺寸';

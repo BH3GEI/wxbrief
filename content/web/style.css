@@ -94,7 +94,7 @@ a.back:active{background:color-mix(in srgb,var(--acc) 14%,transparent)}
 .wxname{flex:1 1 150px;min-width:0;overflow-wrap:anywhere}.wxbtns{display:flex;gap:8px;flex:none;margin-left:auto}.wxbtns button{margin:0;min-height:44px}
 button.tog{min-width:132px}button.tog.on{background:var(--acc);border-color:var(--acc);color:var(--bg);font-weight:600}
 form.wxadd{display:flex;gap:8px;align-items:center;margin-top:10px}form.wxadd select{flex:1;min-width:0;margin:0}form.wxadd button{margin:0;min-height:44px;flex:none}
-.lb{position:fixed;inset:0;z-index:1000;background:rgba(0,0,0,.94);display:flex;flex-direction:column;color:#fff}
+.lb{position:fixed;inset:0;z-index:1000;background:#000;display:flex;flex-direction:column;color:#fff}
 .lb[hidden]{display:none}html.lb-on,html.lb-on body{overflow:hidden}
 .lb-bar{display:flex;justify-content:space-between;align-items:center;gap:12px;
  padding:max(10px,env(safe-area-inset-top)) max(12px,env(safe-area-inset-right)) 10px max(12px,env(safe-area-inset-left))}
@@ -106,3 +106,4 @@ form.wxadd{display:flex;gap:8px;align-items:center;margin-top:10px}form.wxadd se
 .lb-stage img,.lb-stage video{max-width:100%;max-height:100%;object-fit:contain;display:block}
 .lb-full .lb-stage{align-items:flex-start;justify-content:flex-start}.lb-full .lb-stage img{max-width:none;max-height:none;margin:auto}
 .lb-tip{text-align:center;font-size:13px;color:rgba(255,255,255,.7);padding:8px 12px max(10px,env(safe-area-inset-bottom))}
+.lb-wait{position:absolute;color:rgba(255,255,255,.8);font-size:16px}.lb-stage{position:relative}
