@@ -161,6 +161,7 @@ def auto_toggle():
     return '<button type="button" class="tab2" id="autot" style="margin:0">自动刷新</button>'
 
 LOAD_HTML = _asset('loading.html')
+LIGHTBOX_JS = '<script>' + _asset('lightbox.js') + '</script>'
 
 def page(title, body, auto=''):
     js = AUTO_JS.replace('__QUERY__', auto) if auto else ''
@@ -168,7 +169,7 @@ def page(title, body, auto=''):
         # pages without a bar of their own (errors, results of a form): a back button all the same
         body = backbar('/', title, history=True) + body
     return (f'<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">'
-            f'<title>{html.escape(title)}</title><style>{CSS}</style></head><body><main>{body}{js}</main>{LOAD_HTML}</body></html>')
+            f'<title>{html.escape(title)}</title><style>{CSS}</style></head><body><main>{body}{js}</main>{LOAD_HTML}{LIGHTBOX_JS}</body></html>')
 
 def fmt(ts):
     return time.strftime('%m-%d %H:%M', time.localtime(ts)) if ts else '-'
@@ -525,9 +526,9 @@ def media_html(r):
     img = f'<img loading="lazy" src="{u}?thumb=1" alt="{text}">'
     if mj['kind'] == 'video':
         if mj['available'] == 'full':
-            return f'<a class="file" href="{u}">{text}</a><a class="pic" href="{u}">{img}</a>'
+            return f'<a class="file" data-kind="video" href="{u}">{text}</a><a class="pic" data-kind="video" href="{u}">{img}</a>'
         return f'{text} <span class="na">（只有封面）</span><span class="pic">{img}</span>'
-    return f'<a class="pic" href="{u}">{img}</a>'
+    return f'<a class="pic" data-kind="image" href="{u}">{img}</a>'
 
 def base_url(handler):
     host = handler.headers.get('X-Forwarded-Host') or handler.headers.get('Host') or 'brief'

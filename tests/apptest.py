@@ -260,6 +260,15 @@ try:
             def redirect_request(self, *a, **k): return None
         try: ur.build_opener(NR).open(ur.Request(B + '/refresh', data=up.urlencode({'to': bad}).encode(), method='POST'))
         except ur.HTTPError as e: check(f'refresh will not redirect off-site ({bad[:18]})', e.headers.get('Location') == '/')
+    # pictures and videos open in the in-page viewer, never as a bare file page (no way back in a webview)
+    pm = lambda kind, av='full': pages.media_html({'id': 7, 'chat': 'wxid_x', 'text': 'v', 'media': {'kind': kind, 'available': av}})
+    check('media: a picture opens in the viewer', 'data-kind="image"' in pm('image') and 'class="pic"' in pm('image'))
+    check('media: both video links open in the viewer', pm('video').count('data-kind="video"') == 2)
+    check('media: files stay plain links', 'data-kind' not in pm('file'))
+    ph = pages.page('t', '<div class="top">x</div>')
+    check('every page carries the viewer (close button, back gesture, Esc, download)', "box.id='lb'" in ph
+          and 'popstate' in ph and 'Escape' in ph and 'download' in ph and 'pushState' in ph)
+    check('viewer runs before the navigation handler (capture phase)', "show(a.getAttribute('href')" in ph and '},true);' in pages.LIGHTBOX_JS)
     check('safe_back keeps same-site paths', pages.safe_back('/chat?c=a') == '/chat?c=a' and pages.safe_back('') == '/')
 
     v1 = call('/ping?tab=wx', raw=True)[1].decode()
