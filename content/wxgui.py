@@ -278,6 +278,27 @@ class X:
                         out.append((w, self.rect(w), cls))
         return out
 
+    def show_unmapped(self, main):
+        """Map the xpra frames of wechat windows that WeChat has shown but nobody can see. xpra (seamless) maps the
+        frame ("corral") of a new window only while an xpra client is attached (PRE_MAP in seamless.py); with no
+        client the search popup is created, filled and mapped by WeChat, yet stays unviewable inside an unmapped frame
+        (12-18 jobs 1015-1018 search_failed, after the last client left). Only windows WeChat itself mapped (map
+        state Unviewable, WM_STATE Normal) are touched: this does what xpra's window.show() would. Returns them."""
+        out = []
+        for frame in self.tree(self.root)[1]:
+            if self.attrs(frame)['map'] != 0:
+                continue
+            for w in self.tree(frame)[1]:
+                if w == main or not (self.prop(w, 'WM_CLASS') or b'').startswith(b'wechat\0'):
+                    continue
+                st = self.prop(w, 'WM_STATE', self.atom('WM_STATE'))
+                if self.attrs(w)['map'] == 1 and st and st[0] == 1:
+                    self._send(8, struct.pack('<I', frame))         # MapWindow(frame)
+                    out.append(w)
+        if out:
+            self.sync()
+        return out
+
     def popup(self, main):
         """The first such window (WeChat's search-result popup while searching). None if there is none."""
         p = self.popups(main)

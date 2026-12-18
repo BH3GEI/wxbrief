@@ -155,6 +155,23 @@ try:
             r = run(f, '程思哲', text='缩放测试')
             check(f'scale {k} light={light}, window moved: opened, checked and sent', r[0] == 'submitted'
                   and f.sent == [('程思哲', '缩放测试')], r)
+    # no xpra client attached (12-18 jobs 1015-1018): WeChat shows the search popup but xpra leaves its frame unmapped
+    class NoClient(FakeWeChat):
+        framed = False
+        def popup(self, main): return super().popup(main) if self.framed else None
+        def popups(self, main): return super().popups(main) if self.framed else []
+        def show_unmapped(self, main):
+            if self.popup_open and not self.framed:
+                self.framed = True
+                return [1234]
+            return []
+    f = NoClient(current='小王')
+    r = run(f, '程思哲')
+    check('no xpra client: popup frame mapped by us, then sent', r[0] == 'submitted' and f.framed
+          and f.sent == [('程思哲', '你好，测试')], r)
+    f = NoClient(current='小王'); f.show_unmapped = lambda main: []
+    r = run(f, '程思哲')
+    check('no xpra client, frame not mappable: search_failed, nothing sent', r[:2] == ('abort', 'search_failed') and f.sent == [], r)
     f = FakeWeChat(current='小王'); f.origin = (900, 300); f.pop_rect = (100, 100, PW, PH)
     r = run(f, '程思哲'); check('window moved on the screen: sent', r[0] == 'submitted' and f.sent == [('程思哲', '你好，测试')], r)
     f.origin = (20, 40)

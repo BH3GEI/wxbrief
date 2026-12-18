@@ -725,6 +725,10 @@ class Sender:
             p = self.g.popup(win)
             if p or time.time() > end:
                 return p
+            # no xpra client attached: the popup exists but its frame is not mapped (see wxgui.show_unmapped)
+            shown = getattr(self.g, 'show_unmapped', None) and self.g.show_unmapped(win)
+            if shown:
+                self.log('sender: mapped the xpra frame of', shown, '(no xpra client attached)')
             self.sleep(0.1)
 
     def _function_row(self, pimg, want):
