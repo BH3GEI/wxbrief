@@ -1067,6 +1067,9 @@ def loop(log, connect, paused=lambda: False, stop=lambda: False):
             time.sleep(5)
 
 
+_SEARCH_CHANGED_RETRY_WAIT = 1.5
+
+
 def _one(log, connect, paused):
     """One round: heartbeat, then at most one job."""
     try:
@@ -1095,7 +1098,17 @@ def _one(log, connect, paused):
             phase['enter'] = ts
             c = sendq.conn()
             c.execute("update send_queue set phase='enter', ts_before=? where id=?", (ts, job['id'])); c.commit(); c.close()
-        _, ts, note, shot = s.run(job, before_send)
+        try:
+            _, ts, note, shot = s.run(job, before_send)
+        except Abort as e:
+            if e.code == 'search_changed' and not phase.get('enter'):
+                # Search popup can redraw mid-OCR while async results load; nothing was opened or typed,
+                # so one calm retry after settling is strictly idempotent while preserving Sender.run()'s contract.
+                log('sender: job', job['id'], 'transient search_changed before opening chat; retrying once')
+                time.sleep(_SEARCH_CHANGED_RETRY_WAIT)
+                _, ts, note, shot = s.run(job, before_send)
+            else:
+                raise
         sendq.submitted(job['id'], ts, note, shot)
         log('sender: job', job['id'], 'send clicked; verifying')
     except Abort as e:

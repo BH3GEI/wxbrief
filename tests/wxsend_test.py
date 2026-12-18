@@ -738,6 +738,52 @@ try:
     check('mark_unread: matches Chinese 标为未读', wxsend._find_menu_item_y(zh_menu) == 56)
     already_menu = [(23, 'Unpin'), (56, 'Mark as Read'), (91, 'Mute Notifications'), (214, 'Delete')]
     check('mark_unread: skips when already unread (Mark as Read)', wxsend._find_menu_item_y(already_menu) is None)
+
+    # ---- _one(): transient pre-open search_changed retries once safely, persistent fails cleanly
+    sendq.set_sendable(['wxid_retry'])
+    sendq.set_allowed(['wxid_retry'])
+    r1 = sendq.enqueue('wxid_retry', '测试群', 'transient retry ok', 'allowlist')['job_id']
+    r2 = sendq.enqueue('wxid_retry', '测试群', 'persistent search_changed', 'allowlist')['job_id']
+    real_sender = wxsend.Sender
+    real_cool = sendq.COOLDOWN; sendq.COOLDOWN = 0
+    real_wait = wxsend._SEARCH_CHANGED_RETRY_WAIT; wxsend._SEARCH_CHANGED_RETRY_WAIT = 0
+    real_vsecs = sendq.verify_secs; sendq.verify_secs = lambda j: 0
+    attempts = []
+
+    class DummyConn:
+        def close(self): pass
+
+    class RetryOnceSender:
+        def __init__(self, g, log=None): pass
+        def run(self, job, before_send=None):
+            attempts.append(job['id'])
+            if job['id'] == r1 and attempts.count(r1) == 1:
+                raise wxsend.Abort('search_changed', '搜索结果在核对后变了，没有打开')
+            if job['id'] == r2:
+                raise wxsend.Abort('search_changed', '搜索结果在核对后变了，没有打开')
+            if before_send:
+                before_send(123456)
+            return ('submitted', 123456, '', None)
+
+    wxsend.Sender = RetryOnceSender
+    try:
+        wxsend._one(lambda *a: None, lambda: DummyConn(), lambda: False)
+        r1_state = sendq.get(r1)['status']
+        # Finish r1 so sendq.claim() can hand out r2 (queue allows only one in-flight job)
+        c = sendq.conn()
+        c.execute("update send_queue set state='sent', msg_id=999 where id=?", (r1,))
+        c.commit(); c.close()
+        wxsend._one(lambda *a: None, lambda: DummyConn(), lambda: False)
+    finally:
+        wxsend.Sender = real_sender
+        sendq.COOLDOWN = real_cool
+        wxsend._SEARCH_CHANGED_RETRY_WAIT = real_wait
+        sendq.verify_secs = real_vsecs
+    check('_one: transient search_changed retries once and submits',
+          attempts.count(r1) == 2 and r1_state == 'sending', (attempts, r1_state))
+    check('_one: persistent search_changed fails after single retry',
+          attempts.count(r2) == 2 and sendq.get(r2)['status'] == 'failed' and sendq.get(r2)['error'] == 'search_changed',
+          (attempts, sendq.get(r2)))
 finally:
     shutil.rmtree(TMP, ignore_errors=True)
 
