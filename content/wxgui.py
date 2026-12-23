@@ -299,6 +299,77 @@ class X:
             self.sync()
         return out
 
+    def unmanaged_popups(self, main):
+        """Popups WeChat holds open that xpra never took over: top-level wechat windows larger than 200x200, not
+        mapped and without WM_STATE. Left behind when xpra could not make a frame (see xpraleak.py); WeChat goes on
+        using such a window, so no search shows anything until it is closed (12-22 jobs 1719-1726)."""
+        out = []
+        for w in self.tree(self.root)[1]:
+            try:
+                if w == main or not (self.prop(w, 'WM_CLASS') or b'').startswith(b'wechat\0'):
+                    continue
+                g = self.geom(w)
+                if g[2] > 200 and g[3] > 200 and self.attrs(w)['map'] == 0 and not self.prop(w, 'WM_STATE'):
+                    out.append(w)
+            except XError:
+                continue                # it went away meanwhile
+        return out
+
+    # ---- xpra's pixmap names (xpraleak.py) ----
+    def wm_base(self):
+        """The id base of the client that frames WeChat's main window, i.e. xpra. None without a framed window."""
+        main = self.main_window()
+        frame = self.tree(main)[0] if main else self.root
+        return None if frame == self.root else frame & ~self.rid_mask
+
+    def client_sizes(self, base):
+        """(w, h) of every window inside one of xpra's frames."""
+        return [self.geom(w)[2:] for f in self.tree(self.root)[1] if f & ~self.rid_mask == base for w in self.tree(f)[1]]
+
+    def count_pixmaps(self, base):
+        """How many pixmap ids a client holds (X-Resource QueryClientResources)."""
+        xres = self.query_ext(b'X-Resource')
+        if not xres:
+            raise XError('X-Resource extension missing')
+        r = self.req(xres, struct.pack('<I', base), minor=2)
+        for i in range(struct.unpack('<I', r[8:12])[0]):
+            t, n = struct.unpack('<II', r[32 + 8 * i:40 + 8 * i])
+            if t == self.atom('PIXMAP'):
+                return n
+        return 0
+
+    def _batch(self, op, ids):
+        """One request per id in a single write; their sequence numbers."""
+        self.s.sendall(b''.join(struct.pack('<BBHI', op, 0, 2, i) for i in ids))
+        first = self.seq + 1
+        self.seq = (self.seq + len(ids)) & 0xffff
+        return {(first + k) & 0xffff: i for k, i in enumerate(ids)}
+
+    def scan_pixmaps(self, base):
+        """{id: (w, h)} of the client's drawables that are not windows, by asking for the geometry of every id it can
+        have (2^21: about 4 s). Windows are taken out; other kinds of ids have no geometry."""
+        out = {}
+        for a in range(base, base + self.rid_mask + 1, 2048):
+            want = self._batch(14, range(a, min(a + 2048, base + self.rid_mask + 1)))
+            while want:
+                r = self._read_one()
+                if r[0] > 1:
+                    self._event(r)
+                    continue
+                i = want.pop(struct.unpack('<H', r[2:4])[0], None)
+                if i is not None and r[0] == 1:
+                    out[i] = struct.unpack('<HH', r[16:20])
+        for f in self.tree(self.root)[1]:
+            for w in [f] + self.tree(f)[1]:
+                out.pop(w, None)
+        return out
+
+    def free_pixmaps(self, ids):
+        """FreePixmap; an id that is something else only gives an error, nothing happens to it."""
+        for k in range(0, len(ids), 2048):
+            self._batch(54, ids[k:k + 2048])
+            self.sync()
+
     def popup(self, main):
         """The first such window (WeChat's search-result popup while searching). None if there is none."""
         p = self.popups(main)

@@ -21,6 +21,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ppocr
 import sendq
 import wxgui
+import xpraleak
 from wxgui import XError, OffScreen
 
 TESS_LANG = 'chi_sim+eng'
@@ -731,6 +732,11 @@ class Sender:
                 self.log('sender: mapped the xpra frame of', shown, '(no xpra client attached)')
             self.sleep(0.1)
 
+    def _unmanaged(self, win):
+        """Popups WeChat holds open that never got a frame from xpra (see wxgui.unmanaged_popups)."""
+        find = getattr(self.g, 'unmanaged_popups', None)
+        return find(win) if find else []
+
     def _function_row(self, pimg, want):
         """文件传输助手 under the 功能 heading: the first green-disc row whose heading reads 功能 and whose name reads
         exactly the target. None otherwise."""
@@ -799,7 +805,7 @@ class Sender:
         self.g.activate(win)
         self.sleep(0.4)
         img, lay = self._look(win)
-        if self.g.popup(win):
+        if self.g.popup(win) or self._unmanaged(win):
             # a leftover search popup (it takes the keyboard): a click on the empty title strip closes it
             self.g.click(win, lay.W // 2, max(4, lay.header_top // 2))
             self.sleep(0.5)
@@ -825,7 +831,8 @@ class Sender:
             img, lay = self._look(win)
             if stray_safe and lay.chat_open and has_ink(img, lay.input_box, lay.chat_bg):
                 self.g.key('ctrl', 'a'); self.sleep(0.4); self.g.key('backspace'); self.sleep(0.3)
-            raise Abort('search_failed', '粘贴会话名后没有出现搜索结果，已停止')
+            raise Abort('search_failed', '微信已打开搜索弹窗，但云微信的窗口管理器（xpra）没有显示它，已停止'
+                        if self._unmanaged(win) else '粘贴会话名后没有出现搜索结果，已停止')
         pimg = row = None
         prev = None
         # the popup is rebuilt while results load (right after a WeChat restart the first search changed between
@@ -1119,11 +1126,14 @@ def loop(log, connect, paused=lambda: False, stop=lambda: False):
         else:
             sendq.mark_uncertain(j['id'], '发送进程在点「发送」时重启，不确定是否发出；不会重发')
     last_sweep = 0
+    reaper = xpraleak.Reaper(connect, log)
     while not stop():
         try:
             if time.time() - last_sweep > 60:      # copies left in WeChat's container (also those of a previous run)
                 last_sweep = time.time()
                 sweep_wechat(log=log)
+            if not paused() and _wechat_running(log=log):
+                reaper.tick()
             _one(log, connect, paused)
         except Exception as e:               # never let the sender thread die (a locked database, a full disk...)
             log('sender: loop error', repr(e))

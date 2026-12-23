@@ -172,6 +172,22 @@ try:
     f = NoClient(current='小王'); f.show_unmapped = lambda main: []
     r = run(f, '程思哲')
     check('no xpra client, frame not mappable: search_failed, nothing sent', r[:2] == ('abort', 'search_failed') and f.sent == [], r)
+    # xpra out of ids (12-22 jobs 1719-1726): WeChat keeps using a popup that never got a frame until it is closed
+    class Ghost(NoClient):
+        ghost = [55]
+        def show_unmapped(self, main): return []
+        def popup(self, main): return None if self.ghost else FakeWeChat.popup(self, main)
+        def popups(self, main): return [] if self.ghost else FakeWeChat.popups(self, main)
+        def unmanaged_popups(self, main): return self.ghost
+        def click(self, win, x, y):
+            if win == 1 and y < 40 and self.curable: self.ghost = []
+            return super().click(win, x, y)
+    f = Ghost(current='小王'); f.curable = True
+    r = run(f, '程思哲')
+    check('popup left unmanaged by xpra: closed first, then sent', r[0] == 'submitted' and f.sent == [('程思哲', '你好，测试')], r)
+    f = Ghost(current='小王'); f.curable = False
+    r = run(f, '程思哲')
+    check('xpra shows no popup: search_failed names xpra, nothing sent', r[:2] == ('abort', 'search_failed') and 'xpra' in str(r) and f.sent == [], r)
     f = FakeWeChat(current='小王'); f.origin = (900, 300); f.pop_rect = (100, 100, PW, PH)
     r = run(f, '程思哲'); check('window moved on the screen: sent', r[0] == 'submitted' and f.sent == [('程思哲', '你好，测试')], r)
     f.origin = (20, 40)
