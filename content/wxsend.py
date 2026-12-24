@@ -646,18 +646,30 @@ class Sender:
     def _win(self):
         w = self.g.main_window()
         if not w and self.g.hidden_main():
-            # closed to the tray: show it the way a tray click does
-            self.log('sender: WeChat main window hidden, restoring it from the tray')
-            self.g.restore()
-            for _ in range(30):
+            if not self._show_main():
+                # closed to the tray: show it the way a tray click does
+                self.log('sender: WeChat main window hidden, restoring it from the tray')
+                self.g.restore()
+            for i in range(30):
                 self.sleep(0.2)
                 w = self.g.main_window()
                 if w:
                     self.sleep(0.8)         # let it paint
-                    break
+                    w = self.g.main_window()
+                    if w:                   # still there (job 1816: it went away again, and reading it failed)
+                        break
+                if i % 5 == 4:              # WeChat shows it now, but with no xpra client its frame stays unmapped
+                    self._show_main()
         if not w:
             raise Abort('no_window', '没找到微信主窗口（未登录或窗口被最小化/关闭）')
         self._reach(w)
+        return w
+
+    def _show_main(self):
+        show = getattr(self.g, 'show_main', None)
+        w = show() if show else None
+        if w:
+            self.log('sender: mapped the xpra frame of the main window', w, '(no xpra client attached)')
         return w
 
     def _reach(self, win):

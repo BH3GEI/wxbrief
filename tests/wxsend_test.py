@@ -277,6 +277,48 @@ try:
     r = run(f, '程思哲')
     check('main window hidden in the tray: restored, then sent', r[0] == 'submitted' and f.sent == [('程思哲', '你好，测试')], r)
 
+    # ---- the main window shown by WeChat inside an xpra frame nobody mapped (12-24 jobs 1816-1835 no_window)
+    class NoFrame(FakeWeChat):
+        def __init__(self, tray, **k):
+            super().__init__(**k); self.hidden = True; self.tray = tray; self.restores = self.maps = 0
+        def restore(self): self.restores += 1; self.tray = False; return True      # WeChat shows it; the frame stays unmapped
+        def show_main(self):
+            if self.tray or not self.hidden: return None
+            self.maps += 1; self.hidden = False; return self.window
+    f = NoFrame(False, current='小王'); r = run(f, '程思哲')
+    check('main window in an unmapped frame: frame mapped, no tray click, sent once', r[0] == 'submitted' and f.sent == [('程思哲', '你好，测试')]
+          and (f.maps, f.restores) == (1, 0), (r, f.maps, f.restores))
+    f = NoFrame(True, current='小王'); r = run(f, '程思哲')
+    check('hidden in the tray and no xpra client: tray click, then the frame mapped, sent once', r[0] == 'submitted'
+          and f.sent == [('程思哲', '你好，测试')] and (f.maps, f.restores) == (1, 1), (r, f.maps, f.restores))
+    f = NoFrame(True, current='小王'); f.show_main = lambda: None; r = run(f, '程思哲')
+    check('main window that cannot be shown: no_window, nothing sent', r[:2] == ('abort', 'no_window') and not f.sent, r)
+    class Flicker(NoFrame):
+        looks = 0
+        def main_window(self):
+            if not self.hidden:
+                self.looks += 1
+                if self.looks == 2: self.hidden = True      # gone again while it paints
+            return super().main_window()
+    f = Flicker(False, current='小王'); r = run(f, '程思哲')
+    check('main window gone again while painting: mapped again, sent once', r[0] == 'submitted' and f.sent == [('程思哲', '你好，测试')] and f.maps == 2, (r, f.maps))
+
+    # show_main on a window tree: root 1 > frame 10 > window 11
+    class Tree(wxgui.X):
+        def __init__(self, frame=0, win=1, state=1, cls=b'wechat\0wechat\0', title='微信'):
+            self.root, self.sent = 1, []
+            self.m, self.p = {10: frame, 11: win}, {'WM_CLASS': cls, '_NET_WM_NAME': title.encode(), 'WM_STATE': bytes([state, 0, 0, 0])}
+        def atom(self, n): return 0
+        def tree(self, w): return 0, {1: [10], 10: [11]}.get(w, [])
+        def attrs(self, w): return {'map': self.m[w], 'override': 0}
+        def prop(self, w, name, typ=0): return self.p[name] if w == 11 else None
+        def _send(self, op, data=b'', minor=0): self.sent.append((op, int.from_bytes(data, 'little')))
+        def sync(self): pass
+    t = Tree()
+    check('show_main: maps the frame, never the WeChat window', t.show_main() == 11 and t.sent == [(8, 10)], t.sent)
+    check('show_main: leaves alone what WeChat hid, iconified, already visible, other titles and apps',
+          all(x.show_main() is None and not x.sent for x in (Tree(win=0), Tree(state=3), Tree(state=0), Tree(frame=2, win=2), Tree(title='图片'), Tree(cls=b'xpra\0'))))
+
     f = FakeWeChat(current='程思哲'); f.popup_open = True
     check('chat already open but a leftover popup: closed first, then sent', run(f, '程思哲')[0] == 'submitted' and not f.popup_open and f.sent == [('程思哲', '你好，测试')])
     f = FakeWeChat(current='程思哲')

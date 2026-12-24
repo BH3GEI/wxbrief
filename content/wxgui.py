@@ -299,6 +299,28 @@ class X:
             self.sync()
         return out
 
+    def show_main(self):
+        """The same for the main window: WeChat shows it (WM_STATE Normal) but its xpra frame was never mapped, because
+        it was shown again while no xpra client was attached (12-24 jobs 1816-1835 no_window). The tray click cannot help
+        there: for WeChat the window is already up. A window WeChat itself hid or iconified is left to the tray
+        (mapping that one shows it black). Returns the window whose frame was mapped, or None."""
+        for frame in self.tree(self.root)[1]:
+            try:
+                if self.attrs(frame)['map'] != 0:
+                    continue
+                for w in self.tree(frame)[1]:
+                    if not (self.prop(w, 'WM_CLASS') or b'').startswith(b'wechat\0') or \
+                            (self.prop(w, '_NET_WM_NAME', self.atom('UTF8_STRING')) or b'').decode('utf8', 'replace') != '微信':
+                        continue
+                    st = self.prop(w, 'WM_STATE', self.atom('WM_STATE'))
+                    if self.attrs(w)['map'] == 1 and st and st[0] == 1:
+                        self._send(8, struct.pack('<I', frame))         # MapWindow(frame)
+                        self.sync()
+                        return w
+            except XError:
+                continue                # it went away meanwhile
+        return None
+
     def unmanaged_popups(self, main):
         """Popups WeChat holds open that xpra never took over: top-level wechat windows larger than 200x200, not
         mapped and without WM_STATE. Left behind when xpra could not make a frame (see xpraleak.py); WeChat goes on
