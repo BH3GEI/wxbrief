@@ -272,6 +272,40 @@ try:
     f = FakeWeChat(current='小王'); f.popup_flicker = 'always'
     r = run(f, '程思哲')
     check('result list never holds still: aborted, nothing opened', r[:2] == ('abort', 'search_changed') and f.current == '小王' and f.sent == [], r)
+    # 12-27: searching 文件传输助手 (a popular term) grows the popup by the 搜索网络结果 section 1-3 s after it appears,
+    # which puts the popup's scrollbar over the right edge of the highlighted row; that must not read as a change
+    class ScrollbarAppears(FakeWeChat):
+        looks = 0
+        def image(self, win):
+            im = super().image(win)
+            if win == POP:
+                self.looks += 1
+                if self.looks >= 3:                     # the scrollbar strip shows up after the row was read twice
+                    px = bytearray(im.rgb)
+                    for y in range(ROW[0], ROW[1]):
+                        for x in range(im.w - 40, im.w - 15):
+                            px[(y * im.w + x) * 3:(y * im.w + x) * 3 + 3] = bytes((180, 180, 180))
+                    im = wxgui.Image(im.w, im.h, bytes(px))
+            return im
+    f = ScrollbarAppears(current='小王')
+    r = run(f, '程思哲')
+    check('scrollbar appearing in the row\'s right edge as more results load: still opened and sent',
+          r[0] == 'submitted' and f.sent == [('程思哲', '你好，测试')] and f.looks >= 3, (r, f.sent, f.looks))
+
+    # 12-27 job 1935: the click on the search box did not take the focus, so the pasted name went into the open chat's
+    # input box and no popup appeared; the sender empties that box, clicks the search box once more and goes on
+    class FirstSearchClickMissed(FakeWeChat):
+        missed = False
+        def click(self, win, x, y):
+            if win != POP and SEARCH[0] <= x < SEARCH[2] and SEARCH[1] <= y < SEARCH[3] and not self.missed:
+                self.missed = True
+                return
+            return super().click(win, x, y)
+    f = FirstSearchClickMissed(current='小王')
+    r = run(f, '程思哲')
+    check('search box click missed once (name went into the chat input box): retried, sent, no draft left',
+          r[0] == 'submitted' and f.sent == [('程思哲', '你好，测试')] and f.missed and not f.inputs.get('小王'),
+          (r, f.sent, f.inputs))
 
     f = FakeWeChat(current='小王'); f.hidden = True
     r = run(f, '程思哲')

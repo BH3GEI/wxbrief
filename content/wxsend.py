@@ -431,6 +431,19 @@ def function_rows(img):
 
 # The one chat that WeChat's search only lists under 功能 (its first row is then a web suggestion). It is opened
 # from that section only when it is exactly the target, the heading reads 功能 and the name reads exactly.
+# The search popup draws a scrollbar in its rightmost strip as soon as more results load below the first row (12-27:
+# searching 文件传输助手, a popular term, added the 搜索网络结果 section 1-3 s after the popup appeared). That strip
+# is not part of the row, so it is left out when two looks of a row are compared.
+SCROLLBAR = 30      # px at 2x scale
+
+
+def row_pixels(img, row):
+    """The pixels of a result row, without the popup's right-edge scrollbar strip (see SCROLLBAR)."""
+    k = row.get('scale') or popup_scale(img)
+    x0, y0, x1, y1 = row['box']
+    return img.crop(x0, y0, max(x0 + 1, x1 - _sc(k, SCROLLBAR)), y1).rgb
+
+
 FUNCTION_CHATS = {'文件传输助手'}
 
 
@@ -732,7 +745,7 @@ class Sender:
         """Empty the search box. Only called while the search popup is up, i.e. the focus is in the search box."""
         self.g.key('ctrl', 'a'); self.sleep(0.4); self.g.key('backspace'); self.sleep(0.3)
 
-    def _wait_popup(self, win, secs=3.0):
+    def _wait_popup(self, win, secs=5.0):
         end = time.time() + secs
         while True:
             p = self.g.popup(win)
@@ -838,6 +851,22 @@ class Sender:
         self.sleep(0.3)
         self.g.key('ctrl', 'v')
         pop = self._wait_popup(win)
+        if not pop and stray_safe:
+            # the name may have gone into the open chat's input box instead of the search box (the click did not give
+            # the search box the keyboard focus: 12-27 job 1935 left a [草稿] there): empty that box and click the
+            # search box once more before giving up
+            img, lay = self._look(win)
+            if lay.chat_open and has_ink(img, lay.input_box, lay.chat_bg):
+                self.log('sender: pasted name landed in the chat input box; clicking the search box again')
+                img, lay = self._empty_input(win, 'current')
+                self.g.activate(win)
+                self.sleep(0.2)
+                self._click(win, lay.search_click)
+                self.sleep(0.4)
+                self.g.key('ctrl', 'a')
+                self.sleep(0.3)
+                self.g.key('ctrl', 'v')
+                pop = self._wait_popup(win, secs=3.0)
         if not pop:
             # the name did not land in the search box. If it landed in the (empty) input box, it is only our text.
             img, lay = self._look(win)
@@ -862,7 +891,7 @@ class Sender:
             if not r:
                 continue
             pop, pimg, row = p, im, r
-            seen = (p, tuple(r['box']), im.crop(*r['box']).rgb)
+            seen = (p, tuple(r['box']), row_pixels(im, r))
             if seen == prev:
                 break
             prev = seen
@@ -890,9 +919,11 @@ class Sender:
                     self._clear_search()
                     raise Abort('search_mismatch', f'搜索结果第一项是「{got}」，不是「{name}」，没有打开')
                 row = frow
-        # click exactly the row that was read: same popup, same pixels, nothing on top of it
+        # click exactly the row that was read: same popup, same pixels (ignoring the scrollbar strip, which can appear
+        # while more results load), nothing on top of it
         try:
-            same = self.g.popup(win) == pop and self.g.image(pop).crop(*row['box']).rgb == pimg.crop(*row['box']).rgb
+            now = self.g.popup(win)
+            same = now is not None and now == pop and row_pixels(self.g.image(now), row) == row_pixels(pimg, row)
         except XError:
             same = False
         if not same:
